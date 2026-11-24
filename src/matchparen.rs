@@ -734,7 +734,8 @@ pub fn add_matches(ctx: &Ctx, ml: &MatchingList, current: Option<&Delim>) {
                 .virt_text(vec![(text, group.as_str())])
                 .virt_text_pos(ExtmarkVirtTextPosition::Overlay)
                 .build();
-            let _ = buf.set_extmark(
+            let _ = nvimrs::set_extmark(
+                buf.handle(),
                 ns,
                 corr.lnum.saturating_sub(1),
                 corr.cnum.saturating_sub(1),
