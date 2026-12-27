@@ -4,8 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 REPO=$(pwd)
-ORIG=${ORIG:-/mnt/data/repos/vim-matchup}
-SITE=${SITE:-/mnt/data/local/share/nvim/site}
+ORIG=${ORIG:-$HOME/repos/vim-matchup}
+SITE=${SITE:-${XDG_DATA_HOME:-$HOME/.local/share}/nvim/site}
 TS=${TS:-0}
 SUFFIX=""
 TS_CMD="let g:matchup_treesitter_enabled = v:false"

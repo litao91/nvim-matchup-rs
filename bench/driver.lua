@@ -15,17 +15,20 @@ local positions = vim.fn.json_decode(
   vim.fn.join(vim.fn.readfile(files_dir .. '/positions.json'), "\n"))
 
 vim.g.matchup_matchparen_offscreen = {}
-vim.g.matchup_treesitter_enabled = 0
+-- The reference reads this option in Lua, where numeric zero is truthy.
+vim.g.matchup_treesitter_enabled = false
 
 local api = {}
 if engine == 'rs' then
   local m = require('matchup_rs')
-  -- registers the FileType autocmd (native ftplugin -> b:match_words) and
-  -- configures the engine: classic (treesitter off), offscreen disabled.
   m.setup({
     treesitter = { enable = false },
     matchparen = { offscreen = false },
   })
+  api.is_classic = function()
+    local d = m.get_delim('current', 'both_all', {})
+    return d and d.set >= 0
+  end
   api.matching = function()
     local cur = vim.api.nvim_win_get_cursor(0)
     return m.get_matching_at(cur[1], cur[2] + 1, false)
@@ -35,6 +38,9 @@ if engine == 'rs' then
   api.motion = function() m.motion_unmatched(0, 0) end
   api.times = function() return vim.g.matchup_rs_times end
 else
+  api.is_classic = function()
+    return vim.fn['matchup#ts_engine#is_enabled'](vim.api.nvim_get_current_buf()) == 0
+  end
   -- keep delim dicts inside vimscript: they carry Funcrefs which do not
   -- survive the lua round-trip
   vim.api.nvim_exec([[
@@ -51,7 +57,7 @@ else
       return 1
     endfunction
   ]], false)
-  api.matching = function() vim.fn.BenchMatching() end
+  api.matching = function() return vim.fn.BenchMatching() == 1 end
   api.surrounding = function() vim.fn.BenchSurrounding() end
   api.highlight = function() vim.fn['matchup#matchparen#update']() end
   api.motion = function() vim.fn['matchup#motion#find_unmatched'](0, 0) end
@@ -78,7 +84,10 @@ local results = {}
 
 local function run_op(file, opname, iters, before, fn)
   before(1)
-  fn() -- warm-up (also primes syntax/regex caches)
+  local warm = fn() -- also primes syntax/regex caches
+  if opname == 'matching_outer' or opname == 'matching_middle' then
+    assert(warm, 'no delimiter at ' .. opname .. ' in ' .. file)
+  end
   local ts = {}
   for i = 1, iters do
     before(i)
@@ -113,10 +122,12 @@ vim.defer_fn(function()
     local p = positions[name]
     print(engine .. ': ' .. name .. ' (' .. p.lines .. ' lines, '
       .. p.iters .. ' iters)')
-    vim.cmd('edit ' .. files_dir .. '/' .. name)
+    vim.cmd('edit ' .. vim.fn.fnameescape(files_dir .. '/' .. name))
     local iters = p.iters
 
     local ok, err = pcall(function()
+      set_pos(p.middle)
+      assert(api.is_classic(), 'expected classic matching in ' .. name)
       run_op(name, 'matching_outer', iters,
         function() set_pos(p.outer) end, api.matching)
       run_op(name, 'matching_middle', iters,
@@ -131,6 +142,7 @@ vim.defer_fn(function()
     end)
     if not ok then
       print('  ERROR: ' .. tostring(err))
+      vim.cmd('cq!')
     end
   end
 

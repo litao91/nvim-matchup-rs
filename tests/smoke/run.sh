@@ -7,11 +7,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 REPO=$(pwd)
-SITE=${SITE:-/mnt/data/local/share/nvim/site}
+SITE=${SITE:-${XDG_DATA_HOME:-$HOME/.local/share}/nvim/site}
 
-echo "== build =="
-cargo build --release
-cp target/release/libmatchup_rs.so lua/matchup_rs.so
+echo "== Rust integration tests =="
+make headless
 
 run_smoke() { # $1 = g:ts, $2 = label, $3 = g:matchup_treesitter_enabled
   echo "== smoke ($2) =="

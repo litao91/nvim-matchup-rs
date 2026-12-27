@@ -1,34 +1,22 @@
-//! Native FFI bindings to Neovim's C API, matching the **0.13-dev** ABI.
+//! Hot-path bindings for the native Neovim 0.11 through 0.14 APIs.
 //!
-//! nvim-oxi 0.6.0 hardcodes Neovim v0.9/v0.10 signatures and keyset layouts.
-//! On 0.13-dev three things break:
-//!   * `nvim_call_function` gained a leading `uint64_t channel_id`
-//!     (nvim commit 8d51e07fa1) -> oxi's 4-arg binding misaligns -> SIGSEGV.
-//!   * `nvim_echo` now returns `Object` (was void) -> oxi never passes the
-//!     hidden sret pointer -> broken.
-//!   * `nvim_create_autocmd`'s `KeyDict_create_autocmd` layout drifted, so
-//!     oxi's `.callback(...)` LuaRef is read at the wrong offset -> the
-//!     autocmd registers but the callback never fires.
-//!
-//! This module declares those functions with their true current signatures
-//! (verified against ~/repos/neovim/src/nvim/api/*.c) and the exact generated
-//! keyset layouts (~/repos/neovim/build/.../keysets_defs.generated.h), reusing
-//! nvim-oxi's layout-compatible `Object`/`Array`/`Dictionary` for data.
-//! Everything else (handles, `get_var`, `win.get_cursor`, extmarks, ...) keeps
-//! using nvim-oxi, whose bindings for those are still correct.
+//! nvim-oxi 0.6 still assumes older signatures for several calls. In
+//! particular, nvim_call_function now takes a leading channel ID. Use
+//! typed bindings for frequent reads, scans and rendering. Registration
+//! and infrequent operations use Neovim's public API via Rust's mlua
+//! bindings, avoiding dependencies on additional private keyset layouts.
 //!
 //! # Safety contract (every `unsafe` in this module)
 //!
-//! All `unsafe` here is either an FFI call into Neovim's C API or a
-//! `mem::zeroed` keyset, and each relies on the same invariants (restated
-//! briefly at the individual sites):
+//! Native calls, host symbol lookup and zeroed keysets rely on the
+//! following invariants.
 //!
-//! * **ABI** - each `extern "C"` declaration matches nvim 0.13's true signature
-//!   (checked against `~/repos/neovim/build/include/api/*.h.generated.h`), and
+//! * **ABI** - the extern declarations match 0.13/0.14. Older Neovim hosts
+//!   use the signatures and mask offsets selected by `initialize`
+//!   (checked against the corresponding generated API headers), and
 //!   every `KeyDict_*` layout is pinned by the compile-time `size_of!` /
-//!   `offset_of!` asserts below, so field offsets (notably the `Union(String,
-//!   LuaRef)` callbacks and the generator-added `is_set`) cannot silently drift
-//!   the way oxi 0.6's hardcoded 0.9/0.10 layouts do.
+//!   `offset_of!` assertions below. Only fields shared by all supported
+//!   versions are assigned. Extra trailing fields remain zero.
 //! * **String args** - passed as `CStr { data, size }` from `cstr()`, whose
 //!   backing `CString` is bound to a local guard (`_guard`/`_g`/...) that lives
 //!   until the end of the function, i.e. past the call, so `data` stays valid,
@@ -36,13 +24,13 @@
 //! * **Borrowed arrays** - `CArray::borrow` is a non-owning view of a live
 //!   `nvim_oxi::Array` that outlives the call; the view has no `Drop`, so nvim's
 //!   read of it cannot double-free.
-//! * **Return objects** - `arena` is `null`, so nvim allocates results with
-//!   `xmalloc`; the returned `Object`/`Array`/`String` is layout-compatible with
-//!   oxi's and frees that allocation on `Drop` (callers must not free it again).
+//! * **Return objects** - with a null arena, Neovim uses direct allocation
+//!   for owned data. Variable getters require an arena and may also borrow
+//!   the original strings from a Vim dictionary. Never drop these as owned
+//!   oxi objects. Only release copies with documented ownership.
 //! * **Error out-param** - `&mut err` points to a valid `CError` (etype -1 =
-//!   none) that only nvim writes. On error nvim allocates `err.msg`; we leak
-//!   that rare, small string instead of calling `api_clear_error` (a leak, not
-//!   UB).
+//!   none) that only nvim writes. Where exported, `api_clear_error` frees
+//!   `err.msg` on drop, including for frequently absent buffer variables.
 //! * **Channel / threading** - `LUA_INTERNAL_CALL` marks the call in-process,
 //!   which is correct because this code only runs on nvim's main thread inside a
 //!   Lua / autocmd / keymap / user-command callback (nvim's API is
@@ -56,9 +44,8 @@
 use std::ffi::{c_char, c_void, CString};
 use std::ptr;
 
-use nvim_oxi::api::opts::SetExtmarkOpts;
 use nvim_oxi::conversion::FromObject;
-use nvim_oxi::{Array, Dictionary, Object};
+use nvim_oxi::{Array, Dictionary, Object, ObjectKind};
 
 /// `LUA_INTERNAL_CALL` = `(1<<63) + 1` (defs.h: INTERNAL_CALL_MASK, VIML/LUA).
 const LUA_INTERNAL_CALL: u64 = (1u64 << 63) + 1;
@@ -75,10 +62,126 @@ struct CStr {
 
 /// Neovim `Error` = `{ ErrorType type; char *msg; }`, `kErrorTypeNone == -1`.
 #[repr(C)]
-#[derive(Clone, Copy)]
 struct CError {
     etype: i32,
     msg: *mut c_char,
+}
+
+// 0.13 added a channel ID to nvim_call_function and changed both the return
+// value and the arguments of nvim_set_option_value. Resolve the old entry
+// points with their own signatures. Selecting at module load lets the same
+// binary run on both sides of the ABI change.
+struct Legacy {
+    v11: bool,
+    call: unsafe extern "C" fn(CStr, CArray, *mut c_void, *mut CError) -> Object,
+    set: unsafe extern "C" fn(u64, CStr, Object, *const KeyDictOption, *mut CError),
+}
+
+static LEGACY: std::sync::OnceLock<Legacy> = std::sync::OnceLock::new();
+
+pub(crate) fn initialize(funcs: &mlua::Table) -> mlua::Result<()> {
+    use mlua::{Error, ObjectLike};
+    let has = |feature: &str| funcs.call_function::<i64>("has", feature);
+    if has("nvim-0.13")? != 0 {
+        return Ok(());
+    }
+    if has("nvim-0.11")? == 0 {
+        return Err(Error::runtime("matchup-rs requires Neovim 0.11 or newer"));
+    }
+    let v11 = has("nvim-0.12")? == 0;
+    #[cfg(unix)]
+    let host = libloading::os::unix::Library::this();
+    #[cfg(windows)]
+    let host = libloading::os::windows::Library::this().map_err(Error::external)?;
+    // SAFETY: the running executable stays loaded until process exit. Both
+    // signatures match the generated 0.11 and 0.12 headers. No newer call
+    // signature is used on those hosts.
+    let legacy = unsafe {
+        Legacy {
+            v11,
+            call: *host.get(b"nvim_call_function\0").map_err(Error::external)?,
+            set: *host
+                .get(b"nvim_set_option_value\0")
+                .map_err(Error::external)?,
+        }
+    };
+    let _ = LEGACY.set(legacy);
+    Ok(())
+}
+
+// Neovim's allocation helpers are private and not exported by every build.
+// Resolve them once from the host. If absent, keep oxi's normal ownership
+// behavior instead of assuming that Rust and Neovim share an allocator.
+#[derive(Default)]
+struct Cleanup {
+    free_string: Option<unsafe extern "C" fn(nvim_oxi::String)>,
+    clear_error: Option<unsafe extern "C" fn(*mut CError)>,
+    free_blocks: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+fn cleanup() -> &'static Cleanup {
+    static HELPERS: std::sync::OnceLock<Cleanup> = std::sync::OnceLock::new();
+    HELPERS.get_or_init(|| {
+        #[cfg(unix)]
+        let host = libloading::os::unix::Library::this();
+        #[cfg(windows)]
+        let Ok(host) = libloading::os::windows::Library::this() else {
+            return Cleanup::default();
+        };
+        // SAFETY: these are Neovim's API and memory.c signatures. The
+        // executable containing them stays loaded for the process lifetime.
+        unsafe {
+            Cleanup {
+                free_string: host.get(b"api_free_string\0").ok().map(|f| *f),
+                clear_error: host.get(b"api_clear_error\0").ok().map(|f| *f),
+                free_blocks: host.get(b"arena_mem_free\0").ok().map(|f| *f),
+            }
+        }
+    })
+}
+
+impl Drop for CError {
+    fn drop(&mut self) {
+        if self.is_err() {
+            if let Some(clear) = cleanup().clear_error {
+                // SAFETY: only Neovim writes this non-Copy error and its
+                // allocated message is still owned by this value.
+                unsafe { clear(self) };
+            }
+        }
+    }
+}
+
+/// # Safety
+/// `value` must be a uniquely owned string allocated by Neovim. Variable
+/// getters can reuse string storage owned by Neovim.
+unsafe fn copy_result(value: nvim_oxi::String) -> String {
+    let result = value.to_string_lossy().into_owned();
+    if let Some(free) = cleanup().free_string {
+        // SAFETY: Neovim allocated the result and the owned copy is separate.
+        unsafe { free(value) };
+    }
+    result
+}
+
+/// Deliver each line to `consume` while Neovim's copy is still live.
+pub(crate) fn read_lines(
+    buf: &nvim_oxi::api::Buffer,
+    range: std::ops::Range<usize>,
+    mut consume: impl FnMut(&[u8]),
+) -> Option<()> {
+    let free = cleanup().free_string;
+    for line in buf.get_lines(range, true).ok()? {
+        consume(line.as_bytes());
+        if let Some(free) = free {
+            // SAFETY: oxi 0.6 passes a null arena and Lua state. Neovim's
+            // push_linestr returns a fresh xmemdupz per nonempty line and a
+            // null String for empty lines. The iterator transfers ownership,
+            // and consume cannot retain the borrowed bytes.
+            unsafe { free(line) };
+        }
+    }
+    Some(())
 }
 
 impl CError {
@@ -113,31 +216,40 @@ impl CArray {
     }
 }
 
-/// `KeyDict_create_autocmd` (keysets_defs.h:277-288), field order = memory
-/// order. Bit indices from keysets_defs.generated.h.
+/// Shared prefix of the generated set_extmark keysets. After virt_text_pos
+/// the layouts differ between releases, so reserve the rest of the largest
+/// (0.13/0.14) layout as zero-filled storage. The only option selected in
+/// this tail is undo_restore, whose desired value is false in every version.
 #[repr(C)]
-struct KeyDictCreateAutocmd {
+struct KeyDictSetExtmark {
     is_set: u64,
-    buffer: i32,      // Buffer (deprecated)
-    buf: i32,         // Buffer
-    callback: Object, // Union(String, LuaRef)
-    command: CStr,
-    desc: CStr,
-    group: Object, // Union(Integer, String)
-    nested: bool,
-    once: bool,
-    pattern: Object, // Union(String, ArrayOf(String))
+    id: i64,
+    end_line: i64,
+    end_row: i64,
+    end_col: i64,
+    hl_group: Object,
+    virt_text: CArray,
+    virt_text_pos: CStr,
+    tail: [u64; 31],
 }
-const OPTIDX_AUTOCMD_GROUP: u64 = 4;
-const OPTIDX_AUTOCMD_COMMAND: u64 = 7;
-const OPTIDX_AUTOCMD_PATTERN: u64 = 8;
-const OPTIDX_AUTOCMD_CALLBACK: u64 = 9;
 
-impl KeyDictCreateAutocmd {
-    fn zeroed() -> Self {
-        // SAFETY: every field is a plain POD / zero-valid Object (Nil).
-        unsafe { std::mem::zeroed() }
-    }
+const OPTIDX_EXTMARK_END_COL: u64 = 7;
+const OPTIDX_EXTMARK_HL_GROUP: u64 = 12;
+const OPTIDX_EXTMARK_VIRT_TEXT: u64 = 16;
+const OPTIDX_EXTMARK_UNDO_RESTORE: u64 = 21;
+const OPTIDX_EXTMARK_VIRT_TEXT_POS: u64 = 26;
+const _: () = assert!(std::mem::size_of::<KeyDictSetExtmark>() == 360);
+const _: () = assert!(std::mem::offset_of!(KeyDictSetExtmark, end_col) == 32);
+const _: () = assert!(std::mem::offset_of!(KeyDictSetExtmark, hl_group) == 40);
+const _: () = assert!(std::mem::offset_of!(KeyDictSetExtmark, virt_text) == 72);
+const _: () = assert!(std::mem::offset_of!(KeyDictSetExtmark, virt_text_pos) == 96);
+const _: () = assert!(std::mem::offset_of!(KeyDictSetExtmark, tail) == 112);
+
+fn extmark_bit(index: u64) -> u64 {
+    // In 0.11 the mask omitted _subpriority. It precedes the undo_restore
+    // and virt_text_pos bits but follows end_col, hl_group and virt_text.
+    1 << (index
+        - u64::from(index >= OPTIDX_EXTMARK_UNDO_RESTORE && LEGACY.get().is_some_and(|v| v.v11)))
 }
 
 /// `KeyDict_option` (keysets_defs.h:171-180).
@@ -147,183 +259,35 @@ struct KeyDictOption {
     scope: CStr,
     win: i32,
     buf: i32,
-    tab: i32,
-    filetype: CStr,
-    operation: CStr,
-    dry_run: bool,
+    // Older versions have filetype here, newer ones have tab and more
+    // string options. No option past the shared prefix is set.
+    tail: [u64; 6],
 }
 const OPTIDX_OPTION_BUF: u64 = 1;
 const OPTIDX_OPTION_WIN: u64 = 3;
 const OPTIDX_OPTION_SCOPE: u64 = 4;
 
-/// `KeyDict_echo_opts` (keysets_defs.h:370-382); passed zeroed (all defaults).
-#[repr(C)]
-struct KeyDictEchoOpts {
-    is_set: u64,
-    err: bool,
-    verbose: bool,
-    truncate: bool,
-    kind: CStr,
-    id: Object,
-    title: CStr,
-    status: CStr,
-    percent: i64,
-    source: CStr,
-    data: CArray, // Dict = kvec(KeyValuePair); zeroed = empty, never read (is_set=0)
+fn option_bit(index: u64) -> u64 {
+    // 0.13 added tab just before win and scope in the generated mask.
+    1 << (index - u64::from(index >= OPTIDX_OPTION_WIN && LEGACY.get().is_some()))
 }
 
-/// `KeyDict_exec_autocmds` (keysets_defs.h:289-297), field order = memory order.
-#[repr(C)]
-struct KeyDictExecAutocmds {
-    is_set: u64,
-    buffer: i32,   // Buffer (deprecated)
-    buf: i32,      // Buffer
-    group: Object, // Union(Integer, String)
-    modeline: bool,
-    pattern: Object, // Union(String, ArrayOf(String))
-    data: Object,
-}
-const OPTIDX_EXEC_AUTOCMDS_PATTERN: u64 = 5;
-const OPTIDX_EXEC_AUTOCMDS_MODELINE: u64 = 6;
-
-/// `KeyDict_highlight_cterm` (keysets_defs.h:222-239). Empirically 24 bytes:
-/// the generated keyset carries a leading `OptionalKeys is_set` even though the
-/// hand-written struct lists only the 16 bools (verified by the offset asserts
-/// below + runtime link behaviour).
-#[repr(C)]
-struct KeyDictHighlightCterm {
-    is_set: u64,
-    bold: bool,
-    standout: bool,
-    strikethrough: bool,
-    underline: bool,
-    undercurl: bool,
-    underdouble: bool,
-    underdotted: bool,
-    underdashed: bool,
-    italic: bool,
-    reverse: bool,
-    altfont: bool,
-    dim: bool,
-    blink: bool,
-    conceal: bool,
-    overline: bool,
-    nocombine: bool,
-}
-
-/// `KeyDict_highlight` (keysets_defs.h:182-220), field order = memory order.
-/// `Union(Integer, String)` fields are nvim `Object`; `HLGroupID` is `Integer`.
-#[repr(C)]
-struct KeyDictHighlight {
-    is_set: u64,
-    altfont: bool,
-    blink: bool,
-    bold: bool,
-    conceal: bool,
-    dim: bool,
-    italic: bool,
-    nocombine: bool,
-    overline: bool,
-    reverse: bool,
-    standout: bool,
-    strikethrough: bool,
-    undercurl: bool,
-    underdashed: bool,
-    underdotted: bool,
-    underdouble: bool,
-    underline: bool,
-    default_: bool,
-    cterm: KeyDictHighlightCterm,
-    foreground: Object,
-    fg: Object,
-    background: Object,
-    bg: Object,
-    ctermfg: Object,
-    ctermbg: Object,
-    special: Object,
-    sp: Object,
-    link: i64, // HLGroupID
-    link_global: i64,
-    fallback: bool,
-    blend: i64,
-    fg_indexed: bool,
-    bg_indexed: bool,
-    force: bool,
-    update: bool,
-    url: CStr,
-    font: CStr,
-}
-const OPTIDX_HL_LINK: u64 = 8;
-const OPTIDX_HL_DEFAULT: u64 = 16;
-
-// Compile-time layout guards: if the nvim keyset ever drifts (or Object/CStr
-// are not the assumed size), these fail the build instead of silently misreading
-// the struct at runtime (the failure mode that broke oxi's create_autocmd).
 const _: () = assert!(std::mem::size_of::<Object>() == 32);
 const _: () = assert!(std::mem::size_of::<CStr>() == 16);
-const _: () = assert!(std::mem::size_of::<KeyDictHighlightCterm>() == 24);
-const _: () = assert!(std::mem::size_of::<KeyDictHighlight>() == 384);
-const _: () = assert!(std::mem::offset_of!(KeyDictHighlight, default_) == 24);
-const _: () = assert!(std::mem::offset_of!(KeyDictHighlight, cterm) == 32);
-const _: () = assert!(std::mem::offset_of!(KeyDictHighlight, link) == 312);
-const _: () = assert!(std::mem::offset_of!(KeyDictHighlight, url) == 352);
-
-/// `KeyDict_user_command` (keysets_defs.h:99-113), field order = memory order.
-#[repr(C)]
-struct KeyDictUserCommand {
-    is_set: u64,
-    addr: Object,
-    bang: bool,
-    bar: bool,
-    complete: Object,
-    count: Object,
-    desc: Object,
-    force: bool,
-    keepscript: bool,
-    nargs: Object,
-    preview: Object,
-    range: Object,
-    register_: bool,
-}
-const OPTIDX_UCMD_DESC: u64 = 4;
-const OPTIDX_UCMD_FORCE: u64 = 6;
-const _: () = assert!(std::mem::size_of::<KeyDictUserCommand>() == 256);
-const _: () = assert!(std::mem::offset_of!(KeyDictUserCommand, desc) == 112);
-const _: () = assert!(std::mem::offset_of!(KeyDictUserCommand, force) == 144);
-
-/// `KeyDict_keymap` (keysets_defs.h:84-95), field order = memory order.
-/// NOTE: `callback` is a bare `LuaRef` (= nvim `Integer`, i64), *not* a
-/// `Union(String, LuaRef)` Object like the autocmd/user-command callbacks - so
-/// it is 8 bytes at offset 16, and the six bools before it leave 2 pad bytes.
-#[repr(C)]
-struct KeyDictKeymap {
-    is_set: u64,
-    noremap: bool,
-    nowait: bool,
-    silent: bool,
-    script: bool,
-    expr: bool,
-    unique: bool,
-    callback: i64, // LuaRef
-    desc: CStr,
-    replace_keycodes: bool,
-}
-// Bit indices from keysets_defs.generated.h (KEYSET_OPTIDX_keymap__*).
-const OPTIDX_KEYMAP_DESC: u64 = 1;
-const OPTIDX_KEYMAP_SILENT: u64 = 4;
-const OPTIDX_KEYMAP_NOREMAP: u64 = 7;
-const OPTIDX_KEYMAP_CALLBACK: u64 = 8;
-const _: () = assert!(std::mem::size_of::<KeyDictKeymap>() == 48);
-const _: () = assert!(std::mem::offset_of!(KeyDictKeymap, callback) == 16);
-const _: () = assert!(std::mem::offset_of!(KeyDictKeymap, desc) == 24);
+const _: () = assert!(std::mem::size_of::<KeyDictOption>() == 80);
+const _: () = assert!(std::mem::offset_of!(KeyDictOption, buf) == 28);
 
 // SAFETY: these declarations mirror nvim 0.13's exported C ABI (checked against
 // the generated api headers, with every KeyDict_* layout pinned by the asserts
 // above). Calling them is `unsafe`; each wrapper below upholds the module-level
 // Safety contract - CStr/array args backed by locals that outlive the call, a
-// valid `&mut` error out-param, null arena (returned objects own nvim's alloc),
+// valid `&mut` error out-param, scoped arena where required (see above),
 // main-thread only, and LUA_INTERNAL_CALL where a channel id is taken.
 unsafe extern "C" {
+    fn nvim_command(cmd: CStr, err: *mut CError);
+    fn nvim_feedkeys(keys: CStr, mode: CStr, escape_ks: bool);
+    fn nvim_get_mode(arena: *mut c_void) -> Dictionary;
+    fn nvim_strwidth(text: CStr, err: *mut CError) -> i64;
     fn nvim_eval(expr: CStr, arena: *mut c_void, err: *mut CError) -> Object;
     fn nvim_call_function(
         channel_id: u64,
@@ -332,49 +296,6 @@ unsafe extern "C" {
         arena: *mut c_void,
         err: *mut CError,
     ) -> Object;
-    fn nvim_echo(
-        chunks: CArray,
-        history: bool,
-        opts: *const KeyDictEchoOpts,
-        err: *mut CError,
-    ) -> Object;
-    fn nvim_create_autocmd(
-        channel_id: u64,
-        event: Object,
-        opts: *const KeyDictCreateAutocmd,
-        arena: *mut c_void,
-        err: *mut CError,
-    ) -> i64;
-    fn nvim_exec_autocmds(
-        event: Object,
-        opts: *const KeyDictExecAutocmds,
-        arena: *mut c_void,
-        err: *mut CError,
-    );
-    fn nvim_get_hl_id_by_name(name: CStr, err: *mut CError) -> i64;
-    fn nvim_set_hl(
-        channel_id: u64,
-        ns_id: i64,
-        name: CStr,
-        val: *const KeyDictHighlight,
-        err: *mut CError,
-    );
-    fn nvim_create_user_command(
-        channel_id: u64,
-        name: CStr,
-        cmd: Object,
-        opts: *const KeyDictUserCommand,
-        err: *mut CError,
-    );
-    fn nvim_del_user_command(name: CStr, err: *mut CError);
-    fn nvim_set_keymap(
-        channel_id: u64,
-        mode: CStr,
-        lhs: CStr,
-        rhs: CStr,
-        opts: *const KeyDictKeymap,
-        err: *mut CError,
-    );
     fn nvim_get_option_value(name: CStr, opts: *const KeyDictOption, err: *mut CError) -> Object;
     // 0.13 sig: (channel_id, name, value, opts, arena, err) -> Object. oxi 0.6
     // declares this against v0.10 (no `arena`, `void` return) -> ABI-broken here.
@@ -386,60 +307,90 @@ unsafe extern "C" {
         arena: *mut c_void,
         err: *mut CError,
     ) -> Object;
-    fn nvim_get_var(name: CStr, arena: *mut c_void, err: *mut CError) -> Object;
-    fn nvim_get_vvar(name: CStr, arena: *mut c_void, err: *mut CError) -> Object;
-    fn nvim_buf_get_var(buf: i32, name: CStr, arena: *mut c_void, err: *mut CError) -> Object;
-    fn nvim_get_runtime_file(name: CStr, all: bool, arena: *mut c_void, err: *mut CError) -> Array;
-    // 0.13 sig: (buf, ns_id, line, col, Dict(set_extmark)* opts, err) -> Integer.
-    // oxi 0.6's SetExtmarkOpts is smaller than 0.13's keyset (which grew trailing
-    // `_conceal_continuation` / `_subpriority`); see `set_extmark` below.
+    fn nvim_get_var(name: CStr, arena: *mut ApiArena, err: *mut CError) -> Object;
+    fn nvim_get_vvar(name: CStr, arena: *mut ApiArena, err: *mut CError) -> Object;
+    fn nvim_buf_get_var(buf: i32, name: CStr, arena: *mut ApiArena, err: *mut CError) -> Object;
     fn nvim_buf_set_extmark(
         buf: i32,
         ns_id: i64,
         line: i64,
         col: i64,
-        opts: *const SetExtmarkOpts,
+        opts: *mut KeyDictSetExtmark,
         err: *mut CError,
     ) -> i64;
 }
 
-/// `nvim_buf_set_extmark` with nvim-oxi's `SetExtmarkOpts` zero-padded to nvim
-/// 0.13's larger `Dict(set_extmark)`.
-///
-/// 0.13 grew two trailing fields nvim-oxi 0.6 does not know about
-/// (`_conceal_continuation`, `_subpriority`). nvim reads them past the end of
-/// oxi's smaller struct; left as stack garbage they trip the
-/// "_conceal_continuation requires conceal" validation whenever marks overlap.
-/// Embedding oxi's opts in a zeroed buffer makes those trailing fields read 0.
-/// The leading fields callers set keep oxi's layout and mask bits, which match
-/// 0.13 for them (they hash ahead of the two new fields). Returns the extmark id,
-/// or `None` on error.
-pub fn set_extmark(buf: i32, ns: u32, line: usize, col: usize, opts: &SetExtmarkOpts) -> Option<i64> {
-    #[repr(C)]
-    struct Padded {
-        opts: SetExtmarkOpts,
-        // Covers 0.13's trailing `_conceal_continuation` (Boolean) +
-        // `_subpriority` (Integer) with room to spare; stays zero.
-        _tail: [u8; 128],
-    }
-    // SAFETY: an all-zero `SetExtmarkOpts` is a valid bit pattern (mask 0, every
-    // Object/Array/String nil, integers 0, bools false); the tail is zero so nvim
-    // reads 0 for the fields oxi lacks. `padded.opts` is then overwritten with a
-    // clone of the caller's opts before the call.
-    let mut padded: Padded = unsafe { std::mem::zeroed() };
-    padded.opts = opts.clone();
+/// Compute display width without leaking an oxi string per non-ASCII glyph.
+pub(crate) fn strwidth(text: &str) -> Option<usize> {
+    let (_guard, text) = cstr(text)?;
     let mut err = CError::new();
-    // SAFETY: module contract. `padded` outlives the call and is large enough for
-    // 0.13's keyset; `err` is a valid `&mut CError`; main thread only. nvim adopts
-    // no caller string (hl_group is parsed/copied), so the clone's allocations
-    // dropping at function end is fine.
-    let id = unsafe {
-        nvim_buf_set_extmark(buf, ns as i64, line as i64, col as i64, &padded.opts, &mut err)
-    };
-    if err.is_err() {
-        return None;
+    // SAFETY: `text` is borrowed from `_guard` for this synchronous call.
+    let width = unsafe { nvim_strwidth(text, &mut err) };
+    (!err.is_err()).then_some(width as usize)
+}
+
+/// Borrow static, NUL-terminated arguments without allocating an oxi string.
+pub(crate) fn literal(s: &'static std::ffi::CStr) -> Object {
+    // SAFETY: this literal is valid for the process lifetime, including NUL.
+    Object::from(unsafe { nvim_oxi::String::from_raw_parts(s.as_ptr(), s.to_bytes().len()) })
+}
+
+impl KeyDictSetExtmark {
+    fn transient() -> Self {
+        // SAFETY: the zeroed Object represents nil. All other fields admit zero.
+        let mut opts: Self = unsafe { std::mem::zeroed() };
+        // Highlights are recomputed on edits. Recording them in a pending
+        // undo block can accumulate two saved positions per mark per redraw.
+        opts.is_set = extmark_bit(OPTIDX_EXTMARK_UNDO_RESTORE);
+        opts
     }
-    Some(id)
+
+    fn set(&mut self, buf: i32, ns: u32, row: usize, col: usize) {
+        let mut err = CError::new();
+        // SAFETY: the layout is checked above. The argument arrays are kept
+        // alive by the calling wrapper. Neovim copies any text it retains.
+        unsafe { nvim_buf_set_extmark(buf, ns.into(), row as i64, col as i64, self, &mut err) };
+    }
+}
+
+pub(crate) fn add_highlight(
+    buf: i32,
+    ns: u32,
+    group: &'static std::ffi::CStr,
+    row: usize,
+    cols: std::ops::Range<usize>,
+) {
+    let mut opts = KeyDictSetExtmark::transient();
+    opts.is_set |= extmark_bit(OPTIDX_EXTMARK_END_COL) | extmark_bit(OPTIDX_EXTMARK_HL_GROUP);
+    opts.end_col = cols.end as i64;
+    opts.hl_group = literal(group);
+    opts.set(buf, ns, row, cols.start);
+}
+
+pub(crate) fn add_overlay(
+    buf: i32,
+    ns: u32,
+    group: &'static std::ffi::CStr,
+    row: usize,
+    col: usize,
+    text: &str,
+) {
+    let Ok(storage) = CString::new(text) else {
+        return;
+    };
+    // SAFETY: storage stays live until the borrowed chunks have been copied.
+    let content = unsafe { nvim_oxi::String::from_raw_parts(storage.as_ptr(), text.len()) };
+    let chunk = Array::from_iter([Object::from(content), literal(group)]);
+    let chunks = Array::from_iter([Object::from(chunk)]);
+    let mut opts = KeyDictSetExtmark::transient();
+    opts.is_set |=
+        extmark_bit(OPTIDX_EXTMARK_VIRT_TEXT) | extmark_bit(OPTIDX_EXTMARK_VIRT_TEXT_POS);
+    opts.virt_text = CArray::borrow(&chunks);
+    opts.virt_text_pos = CStr {
+        data: c"overlay".as_ptr(),
+        size: c"overlay".to_bytes().len(),
+    };
+    opts.set(buf, ns, row, col);
 }
 
 // --- safe wrappers ---------------------------------------------------------
@@ -453,6 +404,39 @@ fn cstr(s: &str) -> Option<(CString, CStr)> {
     Some((c, cs))
 }
 
+/// Execute a non-remapped selection or motion synchronously. Keep the
+/// command in Rust-owned storage until Neovim finishes executing it.
+pub(crate) fn normal(keys: &str) {
+    let Some((_storage, command)) = cstr(&format!("normal! {keys}")) else {
+        return;
+    };
+    // SAFETY: the command borrows _storage for this call. The owned
+    // error, if any, is cleared on return.
+    unsafe { nvim_command(command, &mut CError::new()) };
+}
+
+/// Cancel an unsuccessful operator before returning to normal mode. Otherwise
+/// a forced characterwise or linewise motion can still delete text even if
+/// the cursor did not move. Insert the cancellation before any queued keys.
+pub(crate) fn cancel_operator() {
+    if get_mode_full().is_some_and(|mode| mode.starts_with("no")) {
+        feed_keys("\x1c\x1e\x1b", c"nix");
+    }
+}
+
+/// Feed a literal, non-remapped key sequence without retaining key strings.
+pub(crate) fn feed_keys(keys: &str, mode: &'static std::ffi::CStr) {
+    let Some((_keys, keys)) = cstr(keys) else {
+        return;
+    };
+    let mode = CStr {
+        data: mode.as_ptr(),
+        size: mode.to_bytes().len(),
+    };
+    // SAFETY: Neovim copies both arguments before returning.
+    unsafe { nvim_feedkeys(keys, mode, false) };
+}
+
 /// Native `nvim_eval` - ONLY for the genuinely-arbitrary vimscript expressions
 /// (expression-valued `b:match_words`, raw `b:match_skip`, linewise-op config).
 /// Everything else uses a dedicated native call.
@@ -460,13 +444,18 @@ pub fn eval(expr: &str) -> Option<Object> {
     let (_guard, cexpr) = cstr(expr)?;
     let mut err = CError::new();
     // SAFETY: module contract; `cexpr` is backed by `_guard` (outlives the
-    // call), `err` is a valid &mut, arena null so the returned Object owns and
-    // frees nvim's allocation on Drop.
+    // call), `err` is a valid &mut and the returned Object owns its data.
     let obj = unsafe { nvim_eval(cexpr, ptr::null_mut(), &mut err) };
     if err.is_err() {
         return None;
     }
     Some(obj)
+}
+
+pub(crate) fn eval_string(expr: &str) -> Option<String> {
+    let value = nvim_oxi::String::try_from(eval(expr)?).ok()?;
+    // SAFETY: nvim_eval copies the result with vim_to_object(..., false).
+    Some(unsafe { copy_result(value) })
 }
 
 pub fn eval_as<V: FromObject>(expr: &str) -> Option<V> {
@@ -483,8 +472,12 @@ pub fn call_function(name: &str, args: &Array) -> Option<Object> {
     // SAFETY: module contract; `cname` is backed by `_guard`, `cargs` borrows
     // the live `args` Array (non-owning view, no Drop), `err` is a valid &mut,
     // arena null so the returned Object owns nvim's allocation.
-    let obj =
-        unsafe { nvim_call_function(LUA_INTERNAL_CALL, cname, cargs, ptr::null_mut(), &mut err) };
+    let obj = unsafe {
+        match LEGACY.get() {
+            Some(v) => (v.call)(cname, cargs, ptr::null_mut(), &mut err),
+            None => nvim_call_function(LUA_INTERNAL_CALL, cname, cargs, ptr::null_mut(), &mut err),
+        }
+    };
     if err.is_err() {
         return None;
     }
@@ -496,21 +489,40 @@ pub fn call_fn_as<V: FromObject>(name: &str, args: &Array) -> Option<V> {
     V::from_object(obj).ok()
 }
 
+pub(crate) fn call_string(name: &str, args: &Array) -> Option<String> {
+    let value = call_fn_as::<nvim_oxi::String>(name, args)?;
+    // SAFETY: _call_function copies the result with vim_to_object(..., false).
+    Some(unsafe { copy_result(value) })
+}
+
+pub(crate) fn has_syntax() -> bool {
+    thread_local! {
+        static ARGS: Array = Array::from_iter([literal(c"syntax_items")]);
+    }
+    ARGS.with(|args| call_fn_as::<i64>("has", args).unwrap_or(0) != 0)
+}
+
+pub(crate) fn state_busy() -> bool {
+    thread_local! {
+        static ARGS: Array = Array::from_iter([literal(c"a")]);
+    }
+    ARGS.with(|args| call_string("state", args).is_some_and(|s| !s.is_empty()))
+}
+
 /// `call_function(name, [])`
 pub fn call_fn0_as<V: FromObject>(name: &str) -> Option<V> {
     call_fn_as(name, &Array::new())
 }
 
-/// Native `nvim_get_mode().mode` - byte-identical to vimscript `mode(1)` on
-/// nvim 0.13 (verified for n / i / v / V / ^V / no / nov / noV / no^V / c /
-/// niI / niV). Unlike `call_function`, oxi's `get_mode` binding is ABI-correct
-/// here (`nvim_get_mode(Arena*) -> Dict`, no channel-id, unchanged
-/// `{mode, blocking}` layout), so it needs no hand-rolled keyset - this just
-/// drops the vimscript-dispatch round-trip. `ModeStr` is a transparent newtype
-/// over `String`, so `to_string()` preserves the exact mode bytes.
+/// Read the full mode directly, including operator-pending suffixes.
 pub fn get_mode_full() -> Option<String> {
-    let gm = nvim_oxi::api::get_mode().ok()?;
-    Some(gm.mode.to_string())
+    // SAFETY: the null arena gives us an owned dictionary. Its keys are
+    // static, but the mode string is allocated by arena_alloc(NULL, ...).
+    let dict = unsafe { nvim_get_mode(ptr::null_mut()) };
+    let (_, mode) = dict.into_iter().find(|(k, _)| k.as_bytes() == b"mode")?;
+    let value = nvim_oxi::String::try_from(mode).ok()?;
+    // SAFETY: nvim_get_mode allocated this value as documented above.
+    Some(unsafe { copy_result(value) })
 }
 
 /// vimscript `mode()` (the abbreviated form) via native `nvim_get_mode`.
@@ -519,55 +531,50 @@ pub fn get_mode_full() -> Option<String> {
 /// (`niI`/`niR`/`niV` -> `n`); every other mode string is identical. Use this
 /// where the original called `mode()` with no argument.
 pub fn get_mode() -> Option<String> {
-    let m = get_mode_full()?;
-    Some(if m.starts_with("no") {
-        "no".to_string()
-    } else if m.starts_with("ni") {
-        "n".to_string()
-    } else {
-        m
-    })
+    Some(short_mode(&get_mode_full()?).to_owned())
 }
 
-/// Native `nvim_echo` with a single plain-text chunk (history=true).
-pub fn echo(text: &str) {
-    let chunks = Array::from_iter([Object::from(Array::from_iter([Object::from(text)]))]);
-    let cchunks = CArray::borrow(&chunks);
-    // SAFETY: all-zero `KeyDictEchoOpts` is a valid value (is_set = 0, so nvim
-    // reads no optional field); see the module Safety contract.
-    let opts: KeyDictEchoOpts = unsafe { std::mem::zeroed() };
-    let mut err = CError::new();
-    // SAFETY: module contract; `cchunks` borrows the live `chunks` local, opts
-    // and err are valid pointers, and the returned Object (`_ret`) owns and
-    // frees nvim's allocation when it drops at the end of this function.
-    let _ret = unsafe { nvim_echo(cchunks, true, &opts, &mut err) };
-    // _ret (Object) drops here, freeing nvim's allocation.
+pub fn short_mode(mode: &str) -> &str {
+    if mode.starts_with("no") {
+        "no"
+    } else if mode.starts_with("ni") {
+        "n"
+    } else {
+        mode
+    }
 }
 
 /// Native option read. `buf`/`win` = 0 means global scope.
 pub fn get_option_value(name: &str, buf: i32, win: i32) -> Option<Object> {
-    get_option_scoped(name, "", buf, win)
+    get_option_scoped(name, c"", buf, win)
 }
 
 /// Native option read with an explicit `scope` ("", "local", "global").
-fn get_option_scoped(name: &str, scope: &str, buf: i32, win: i32) -> Option<Object> {
+fn get_option_scoped(
+    name: &str,
+    scope: &'static std::ffi::CStr,
+    buf: i32,
+    win: i32,
+) -> Option<Object> {
     let (_guard, cname) = cstr(name)?;
-    let (_sguard, cscope) = cstr(scope)?;
     // SAFETY: all-zero `KeyDictOption` is valid (is_set = 0); the optional
     // scope/buf/win fields are set below only alongside their is_set bits, and
-    // `cscope` is backed by `_sguard` which outlives the call. Module contract.
+    // scope is backed by a static literal.
     let mut opts: KeyDictOption = unsafe { std::mem::zeroed() };
-    if !scope.is_empty() {
-        opts.scope = cscope;
-        opts.is_set |= 1 << OPTIDX_OPTION_SCOPE;
+    if !scope.to_bytes().is_empty() {
+        opts.scope = CStr {
+            data: scope.as_ptr(),
+            size: scope.to_bytes().len(),
+        };
+        opts.is_set |= option_bit(OPTIDX_OPTION_SCOPE);
     }
     if buf != 0 {
         opts.buf = buf;
-        opts.is_set |= 1 << OPTIDX_OPTION_BUF;
+        opts.is_set |= option_bit(OPTIDX_OPTION_BUF);
     }
     if win != 0 {
         opts.win = win;
-        opts.is_set |= 1 << OPTIDX_OPTION_WIN;
+        opts.is_set |= option_bit(OPTIDX_OPTION_WIN);
     }
     let mut err = CError::new();
     // SAFETY: module contract; `cname`/`opts.scope` are backed by locals that
@@ -585,10 +592,18 @@ pub fn get_option_as<V: FromObject>(name: &str, buf: i32, win: i32) -> Option<V>
     V::from_object(obj).ok()
 }
 
+pub(crate) fn option_string(name: &str, buf: i32, win: i32) -> Option<String> {
+    let value = get_option_as::<nvim_oxi::String>(name, buf, win)?;
+    // SAFETY: nvim_get_option_value is FUNC_API_RET_ALLOC.
+    Some(unsafe { copy_result(value) })
+}
+
 /// Window-local option read (`&l:{name}` in vimscript).
-pub fn get_option_local_as<V: FromObject>(name: &str, win: i32) -> Option<V> {
-    let obj = get_option_scoped(name, "local", 0, win)?;
-    V::from_object(obj).ok()
+pub(crate) fn local_option_string(name: &str, win: i32) -> Option<String> {
+    let obj = get_option_scoped(name, c"local", 0, win)?;
+    let value = nvim_oxi::String::try_from(obj).ok()?;
+    // SAFETY: nvim_get_option_value is FUNC_API_RET_ALLOC for all scopes.
+    Some(unsafe { copy_result(value) })
 }
 
 /// Native window-local option set - the equivalent of
@@ -596,312 +611,131 @@ pub fn get_option_local_as<V: FromObject>(name: &str, win: i32) -> Option<V> {
 /// Hand-rolled because oxi 0.6's binding targets nvim v0.10 (missing the `arena`
 /// param and the `Object` return) and is ABI-broken on 0.13.
 pub fn set_option_local(name: &str, win: i32, value: &str) -> bool {
+    set_option_string(name, 0, win, value)
+}
+
+pub(crate) fn set_option_string(name: &str, buf: i32, win: i32, value: &str) -> bool {
     let (_ng, cname) = match cstr(name) {
         Some(x) => x,
         None => return false,
     };
-    let vobj = Object::from(value.to_string());
-    // nvim copies `value` synchronously and does not adopt it, so ownership stays
-    // with `vobj` (freed once at end of scope) and C gets a bitwise copy. The
-    // copy moved into the `extern "C"` call is forgotten (such args are not
-    // dropped), so the string is freed exactly once - no leak, no double-free.
-    let vcopy = unsafe { ptr::read(&vobj) };
+    let Ok(storage) = CString::new(value) else {
+        return false;
+    };
+    // SAFETY: storage holds value.len() bytes plus the terminating NUL.
+    // Neovim copies this option synchronously, leaving storage with Rust.
+    let value = unsafe { nvim_oxi::String::from_raw_parts(storage.as_ptr(), value.len()) };
     // SAFETY: all-zero `KeyDictOption` is valid (is_set = 0); `win` is set with
     // its is_set bit. Rest per the module contract.
     let mut opts: KeyDictOption = unsafe { std::mem::zeroed() };
+    if buf != 0 {
+        opts.buf = buf;
+        opts.is_set |= option_bit(OPTIDX_OPTION_BUF);
+    }
     if win != 0 {
         opts.win = win;
-        opts.is_set |= 1 << OPTIDX_OPTION_WIN;
+        opts.is_set |= option_bit(OPTIDX_OPTION_WIN);
     }
     let mut err = CError::new();
     // SAFETY: `cname` is backed by `_ng` (outlives the call), `opts`/`err` are
     // valid pointers, arena is null so any nvim allocation uses xmalloc (the
-    // returned `Object` owns and frees it), `vcopy` ownership is as above, and
+    // returned `Object` owns it), `value` borrows storage as above, and
     // LUA_INTERNAL_CALL is the internal channel id.
-    let ret = unsafe {
-        nvim_set_option_value(LUA_INTERNAL_CALL, cname, vcopy, &opts, ptr::null_mut(), &mut err)
-    };
-    drop(ret);
+    unsafe {
+        if let Some(v) = LEGACY.get() {
+            (v.set)(
+                LUA_INTERNAL_CALL,
+                cname,
+                Object::from(value),
+                &opts,
+                &mut err,
+            );
+        } else {
+            nvim_set_option_value(
+                LUA_INTERNAL_CALL,
+                cname,
+                Object::from(value),
+                &opts,
+                ptr::null_mut(),
+                &mut err,
+            );
+        }
+    }
     !err.is_err()
 }
 
-/// Native `nvim_get_var` (g: scope).
-pub fn get_var_as<V: FromObject>(name: &str) -> Option<V> {
-    let (_g, cname) = cstr(name)?;
-    let mut err = CError::new();
-    // SAFETY: module contract; `cname` is backed by `_g` (outlives the call),
-    // `err` is a valid &mut, arena null so the returned Object owns nvim's alloc.
-    let obj = unsafe { nvim_get_var(cname, ptr::null_mut(), &mut err) };
-    if err.is_err() {
-        None
-    } else {
-        V::from_object(obj).ok()
+/// Neovim's ARENA_EMPTY. Unlike arena_alloc, dict_get_value requires a
+/// non-null arena even for scalar values that never allocate a block.
+#[repr(C)]
+#[derive(Default)]
+struct ApiArena {
+    cur_blk: *mut c_void,
+    pos: usize,
+    size: usize,
+}
+
+impl Drop for ApiArena {
+    fn drop(&mut self) {
+        if !self.cur_blk.is_null() {
+            if let Some(free) = cleanup().free_blocks {
+                // SAFETY: arena_finish returns exactly cur_blk and resets
+                // the arena. This arena is already being dropped, and no
+                // references to its contents can escape Scope::read.
+                unsafe { free(self.cur_blk) };
+            }
+        }
     }
 }
 
-/// Native `nvim_get_vvar` (v: scope, e.g. count/operator/register/insertmode).
-pub fn get_vvar_as<V: FromObject>(name: &str) -> Option<V> {
-    let (_g, cname) = cstr(name)?;
-    let mut err = CError::new();
-    // SAFETY: module contract; `cname` is backed by `_g`, `err` is a valid &mut,
-    // arena null so the returned Object owns nvim's allocation.
-    let obj = unsafe { nvim_get_vvar(cname, ptr::null_mut(), &mut err) };
-    if err.is_err() {
-        None
-    } else {
-        V::from_object(obj).ok()
+pub(crate) enum Scope {
+    Global,
+    Vim,
+    Buffer(i32),
+}
+
+impl Scope {
+    fn read<T>(self, name: &str, convert: impl FnOnce(&Object) -> Option<T>) -> Option<T> {
+        let (_guard, name) = cstr(name)?;
+        let mut err = CError::new();
+        let mut arena = ApiArena::default();
+        // SAFETY: all inputs live across the call. Strings may be borrowed
+        // from the dictionary and containers belong to the arena. Suppress
+        // oxi's recursive Drop even for unexpected list or dict values.
+        let value = std::mem::ManuallyDrop::new(unsafe {
+            match self {
+                Self::Global => nvim_get_var(name, &mut arena, &mut err),
+                Self::Vim => nvim_get_vvar(name, &mut arena, &mut err),
+                Self::Buffer(buf) => nvim_buf_get_var(buf, name, &mut arena, &mut err),
+            }
+        });
+        if err.is_err() {
+            return None;
+        }
+        convert(&value)
     }
-}
 
-/// Native `nvim_buf_get_var` (b: scope) by buffer handle.
-pub fn buf_get_var_as<V: FromObject>(buf: i32, name: &str) -> Option<V> {
-    let (_g, cname) = cstr(name)?;
-    let mut err = CError::new();
-    // SAFETY: module contract; `buf` is a valid handle, `cname` is backed by
-    // `_g`, `err` is a valid &mut, arena null so the returned Object owns
-    // nvim's allocation.
-    let obj = unsafe { nvim_buf_get_var(buf, cname, ptr::null_mut(), &mut err) };
-    if err.is_err() {
-        None
-    } else {
-        V::from_object(obj).ok()
+    pub(crate) fn exists(self, name: &str) -> bool {
+        self.read(name, |_| Some(())).is_some()
     }
-}
 
-/// Native `nvim_get_runtime_file`.
-pub fn get_runtime_file(name: &str, all: bool) -> Option<Array> {
-    let (_g, cname) = cstr(name)?;
-    let mut err = CError::new();
-    // SAFETY: module contract; `cname` is backed by `_g`, `err` is a valid &mut,
-    // arena null so the returned Array owns and frees nvim's allocation.
-    let arr = unsafe { nvim_get_runtime_file(cname, all, ptr::null_mut(), &mut err) };
-    if err.is_err() {
-        None
-    } else {
-        Some(arr)
+    pub(crate) fn number(self, name: &str) -> Option<i64> {
+        self.read(name, |v| match v.kind() {
+            // SAFETY: the object tag selects the corresponding union field.
+            ObjectKind::Integer => Some(unsafe { v.as_integer_unchecked() }),
+            ObjectKind::Boolean => Some(unsafe { v.as_boolean_unchecked() }.into()),
+            _ => None,
+        })
     }
-}
 
-/// Register an autocmd whose handler is a native Rust callback (a real LuaRef
-/// built by nvim-oxi's registry, packed into a correctly-laid-out
-/// `KeyDict_create_autocmd`). `f` returns whether to delete the autocmd.
-pub fn create_autocmd_cb<F>(events: &[&str], group: i32, pattern: &str, f: F) -> bool
-where
-    F: Fn(nvim_oxi::api::types::AutocmdCallbackArgs) -> bool + 'static,
-{
-    use nvim_oxi::Function;
-    let func: Function<nvim_oxi::api::types::AutocmdCallbackArgs, bool> =
-        Function::from_fn(move |args| -> nvim_oxi::Result<bool> { Ok(f(args)) });
-    let cb_obj = Object::from(func); // tagged LuaRef object
-
-    let event_arr = Array::from_iter(events.iter().map(|e| Object::from(*e)));
-    let event = Object::from(event_arr);
-
-    let mut opts = KeyDictCreateAutocmd::zeroed();
-    opts.callback = cb_obj;
-    opts.is_set |= 1 << OPTIDX_AUTOCMD_CALLBACK;
-    opts.group = Object::from(group as i64);
-    opts.is_set |= 1 << OPTIDX_AUTOCMD_GROUP;
-    opts.pattern = Object::from(pattern.to_string());
-    opts.is_set |= 1 << OPTIDX_AUTOCMD_PATTERN;
-
-    let mut err = CError::new();
-    // SAFETY: module contract; `event`/`opts.pattern`/`opts.group` are owned
-    // Objects valid for the call, `opts` is a KeyDictCreateAutocmd whose layout
-    // is compile-time asserted, its `callback` is a LuaRef Object that nvim
-    // adopts (oxi's Object does not unref a LuaRef on Drop, so no double-free),
-    // `err` is a valid &mut, and arena is null.
-    let id =
-        unsafe { nvim_create_autocmd(LUA_INTERNAL_CALL, event, &opts, ptr::null_mut(), &mut err) };
-    !err.is_err() && id > 0
-}
-
-/// Register a command-string autocmd through the same corrected keyset (used
-/// where a native callback is not wanted).
-pub fn create_autocmd_cmd(events: &[&str], group: i32, pattern: &str, command: &str) -> bool {
-    let event_arr = Array::from_iter(events.iter().map(|e| Object::from(*e)));
-    let event = Object::from(event_arr);
-    // The CString guard lives until after the call; nvim copies `command`.
-    let (_cmd_guard, ccmd) = match cstr(command) {
-        Some(x) => x,
-        None => return false,
-    };
-    let mut opts = KeyDictCreateAutocmd::zeroed();
-    opts.command = ccmd;
-    opts.is_set |= 1 << OPTIDX_AUTOCMD_COMMAND;
-    opts.group = Object::from(group as i64);
-    opts.is_set |= 1 << OPTIDX_AUTOCMD_GROUP;
-    opts.pattern = Object::from(pattern.to_string());
-    opts.is_set |= 1 << OPTIDX_AUTOCMD_PATTERN;
-    let mut err = CError::new();
-    // SAFETY: module contract; `opts.command` (`ccmd`) is backed by `_cmd_guard`
-    // (outlives the call) and nvim copies it, `event`/pattern/group are owned
-    // Objects, `opts` layout is compile-time asserted, `err` is a valid &mut,
-    // arena null.
-    let id =
-        unsafe { nvim_create_autocmd(LUA_INTERNAL_CALL, event, &opts, ptr::null_mut(), &mut err) };
-    !err.is_err() && id > 0
-}
-
-/// Fire a `User {name}` autocmd natively (`nvim_exec_autocmds`), a graceful
-/// no-op when nothing is registered. Replaces the vimscript
-/// `if exists('#User#X') | doautocmd <nomodeline> User X | endif`.
-pub fn exec_user_autocmd(name: &str) {
-    let event = Object::from("User");
-    // SAFETY: all-zero KeyDictExecAutocmds is valid (is_set = 0); module contract.
-    let mut opts: KeyDictExecAutocmds = unsafe { std::mem::zeroed() };
-    opts.pattern = Object::from(name.to_string());
-    opts.is_set |= 1 << OPTIDX_EXEC_AUTOCMDS_PATTERN;
-    opts.modeline = false; // <nomodeline>
-    opts.is_set |= 1 << OPTIDX_EXEC_AUTOCMDS_MODELINE;
-    let mut err = CError::new();
-    // SAFETY: module contract; `event`/`opts.pattern` are owned Objects valid for
-    // the call, `opts` layout is compile-time asserted, `err` is a valid &mut,
-    // arena null (this call returns no object).
-    unsafe { nvim_exec_autocmds(event, &opts, ptr::null_mut(), &mut err) };
-}
-
-/// Link highlight group `name` to `target` in the global namespace, without
-/// overriding an existing definition - the native `nvim_set_hl` equivalent of
-/// `hi def link {name} {target}`. `link` takes an HLGroupID, so `target` is
-/// resolved by name first.
-pub fn set_hl_link(name: &str, target: &str) {
-    let (_tguard, ctarget) = match cstr(target) {
-        Some(x) => x,
-        None => return,
-    };
-    let mut err = CError::new();
-    // SAFETY: module contract; `ctarget` is backed by `_tguard` (outlives the
-    // call) and `err` is a valid &mut. Returns an HLGroupID (i64).
-    let id = unsafe { nvim_get_hl_id_by_name(ctarget, &mut err) };
-    if err.is_err() {
-        return;
+    pub(crate) fn text(self, name: &str) -> Option<String> {
+        self.read(name, |v| {
+            (v.kind() == ObjectKind::String).then(|| {
+                // SAFETY: the tag was checked. Copy the string before any
+                // further Neovim call can invalidate dictionary storage.
+                unsafe { v.as_nvim_str_unchecked() }
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        })
     }
-    let (_nguard, cname) = match cstr(name) {
-        Some(x) => x,
-        None => return,
-    };
-    // SAFETY: all-zero KeyDictHighlight is valid - is_set = 0, bools false, the
-    // nested KeyDictHighlightCterm is itself all-zero (its own is_set = 0), and
-    // the String/Object/Integer fields are zero-valid (Nil/empty). Layout is
-    // compile-time asserted; only `link`/`default_` are set below, each with its
-    // is_set bit.
-    let mut val: KeyDictHighlight = unsafe { std::mem::zeroed() };
-    val.link = id;
-    val.is_set |= 1 << OPTIDX_HL_LINK;
-    val.default_ = true;
-    val.is_set |= 1 << OPTIDX_HL_DEFAULT;
-    let mut err = CError::new();
-    // SAFETY: module contract; ns_id 0 = global namespace, `cname` is backed by
-    // `_nguard`, `val` is a valid asserted-layout KeyDictHighlight, `err` is a
-    // valid &mut.
-    unsafe { nvim_set_hl(LUA_INTERNAL_CALL, 0, cname, &val, &mut err) };
-}
-
-/// Define a user command whose handler is a native Rust callback (a LuaRef
-/// packed as the `Union(String, LuaRef)` cmd), via the correctly-laid-out
-/// `KeyDict_user_command`. `force = true` mirrors `command!`. The callback
-/// receives the command-args table (ignored by our no-arg commands).
-pub fn create_user_command_cb<F>(name: &str, desc: &str, f: F) -> bool
-where
-    F: Fn(Dictionary) + 'static,
-{
-    use nvim_oxi::Function;
-    let func: Function<Dictionary, ()> = Function::from_fn(move |args| -> nvim_oxi::Result<()> {
-        f(args);
-        Ok(())
-    });
-    let cmd = Object::from(func); // tagged LuaRef object
-
-    let (_ng, cname) = match cstr(name) {
-        Some(x) => x,
-        None => return false,
-    };
-    // SAFETY: all-zero KeyDictUserCommand is valid (is_set = 0, Object fields
-    // Nil, bools false); layout is compile-time asserted. Module contract.
-    let mut opts: KeyDictUserCommand = unsafe { std::mem::zeroed() };
-    opts.force = true;
-    opts.is_set |= 1 << OPTIDX_UCMD_FORCE;
-    opts.desc = Object::from(desc.to_string());
-    opts.is_set |= 1 << OPTIDX_UCMD_DESC;
-    let mut err = CError::new();
-    // SAFETY: module contract; `cname` is backed by `_ng`, `cmd` is a LuaRef
-    // Object nvim adopts (oxi's Object does not unref a LuaRef on Drop, so no
-    // double-free), `opts` layout is asserted, `err` is a valid &mut.
-    unsafe { nvim_create_user_command(LUA_INTERNAL_CALL, cname, cmd, &opts, &mut err) };
-    !err.is_err()
-}
-
-/// Define a keymap whose handler is a native Rust callback (a bare `LuaRef`
-/// packed into the correctly-laid-out `KeyDict_keymap`), the equivalent of
-/// `nvim_set_keymap` with a Lua function rhs. `noremap` + `silent` are forced
-/// (mirroring the old `<cmd>` mappings). Keymap callbacks are invoked with no
-/// arguments (mapping.c: `Array args = ARRAY_DICT_INIT`), hence
-/// `Function<(), ()>`. nvim takes ownership of the ref (mapping.c:2802 sets
-/// `opts->callback = LUA_NOREF`) and oxi's `Function` has no `Drop`, so there
-/// is no double-unref; the ref lives until the mapping is deleted.
-pub fn set_keymap_cb<F>(mode: &str, lhs: &str, desc: &str, f: F) -> bool
-where
-    F: Fn() + 'static,
-{
-    use nvim_oxi::Function;
-    let func: Function<(), ()> = Function::from_fn(move |()| -> nvim_oxi::Result<()> {
-        f();
-        Ok(())
-    });
-    // oxi's LuaRef is c_int (i32); nvim's keymap callback field is Integer (i64).
-    let luaref = func.lua_ref() as i64;
-
-    let (_mg, cmode) = match cstr(mode) {
-        Some(x) => x,
-        None => return false,
-    };
-    let (_lg, clhs) = match cstr(lhs) {
-        Some(x) => x,
-        None => return false,
-    };
-    let (_rg, crhs) = match cstr("") {
-        Some(x) => x,
-        None => return false,
-    };
-    let (_dg, cdesc) = match cstr(desc) {
-        Some(x) => x,
-        None => return false,
-    };
-
-    // SAFETY: all-zero KeyDictKeymap is a valid bit pattern (is_set = 0, so nvim
-    // reads no optional field yet; bools false; `desc` = empty CStr; the bare i64
-    // `callback` is overwritten below before the call). Layout is compile-time
-    // asserted. Module contract.
-    let mut opts: KeyDictKeymap = unsafe { std::mem::zeroed() };
-    opts.callback = luaref;
-    opts.is_set |= 1 << OPTIDX_KEYMAP_CALLBACK;
-    opts.desc = cdesc;
-    opts.is_set |= 1 << OPTIDX_KEYMAP_DESC;
-    opts.noremap = true;
-    opts.is_set |= 1 << OPTIDX_KEYMAP_NOREMAP;
-    opts.silent = true;
-    opts.is_set |= 1 << OPTIDX_KEYMAP_SILENT;
-
-    let mut err = CError::new();
-    // SAFETY: module contract; `cmode`/`clhs`/`crhs`/`cdesc` are backed by their
-    // `_mg`/`_lg`/`_rg`/`_dg` guards (all outlive the call), `opts.callback` is a
-    // LuaRef nvim adopts (mapping.c sets `opts->callback = LUA_NOREF`; oxi's
-    // Function has no Drop, so no double-unref), `opts` layout is asserted, and
-    // `err` is a valid &mut.
-    unsafe { nvim_set_keymap(LUA_INTERNAL_CALL, cmode, clhs, crhs, &opts, &mut err) };
-    !err.is_err()
-}
-
-/// Delete a user command natively (`nvim_del_user_command`). A missing command
-/// is not an error for our purposes (mirrors `silent! delcommand`).
-pub fn del_user_command(name: &str) {
-    let (_g, cname) = match cstr(name) {
-        Some(x) => x,
-        None => return,
-    };
-    let mut err = CError::new();
-    // SAFETY: module contract; `cname` is backed by `_g` (outlives the call) and
-    // `err` is a valid &mut. A missing command only sets `err`, which we ignore.
-    unsafe { nvim_del_user_command(cname, &mut err) };
 }

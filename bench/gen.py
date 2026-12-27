@@ -6,8 +6,9 @@ large vimscript file (concatenated nvim runtime syntax files). Each
 synthetic file is one outer block containing S sibling nested blocks
 followed by a cursor-target line, so that:
 
-- get_matching at the outer delim scans the whole file (depth counting),
-- get_surrounding from the target line walks back past every sibling,
+- the default search limit stops an outer scan before the closing delimiter,
+- matching at the middle position finds a complete sibling pair,
+- the target line exercises an unsuccessful search for an enclosing pair,
 - highlight/motion exercise the same scans end to end.
 
 Also writes bench/files/positions.json:
@@ -16,11 +17,15 @@ Also writes bench/files/positions.json:
 """
 import json
 import os
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, 'files')
-RUNTIME = '/mnt/data/local/share/nvim/runtime'
+RUNTIME = os.environ.get('VIMRUNTIME') or subprocess.check_output([
+    'nvim', '--headless', '-u', 'NONE', '-i', 'NONE',
+    '-c', 'lua io.write(vim.env.VIMRUNTIME)', '-c', 'qa!',
+], text=True).strip()
 
 SIZES = [
     ('2k', 2_000, 50),
@@ -71,7 +76,7 @@ def gen_c(target):
         lines.append('    for (int i = 0; i < 2; i++) {')
         lines.append('      while (n > 0) {')
         if k == mid_sibling:
-            middle = (base + 1, 3)
+            middle = (base + 1, len(lines[base]))  # opening brace
         for f in range(filler):
             lines.append('        int x%d = %d;' % (k, f))
         lines.append('      }')
@@ -81,7 +86,7 @@ def gen_c(target):
     lines.append('  n = 0;')
     lines.append('  return n;')
     lines.append('}')
-    return lines, (1, 1), middle, deep
+    return lines, (1, len(lines[0])), middle, deep
 
 
 def gen_lua(target):
@@ -107,7 +112,7 @@ def gen_lua(target):
     lines.append('  local target = 1')
     lines.append('  return target')
     lines.append('end')
-    return lines, (1, 1), middle, deep
+    return lines, (1, 7), middle, deep
 
 
 def gen_real_vim(target):

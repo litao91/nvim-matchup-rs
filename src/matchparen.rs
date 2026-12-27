@@ -6,8 +6,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
 
-use nvim_oxi::api::{self, types::ExtmarkVirtTextPosition};
-use nvim_oxi::{Array, Dictionary, Object};
+use mlua::ObjectLike;
+use nvim_oxi::api;
+use nvim_oxi::{Array, Object};
 
 use crate::engine::{self, Ctx, Direction, GetDelimOpts, MatchOpts};
 use crate::nvimrs;
@@ -20,7 +21,7 @@ type SharedState = Rc<State>;
 thread_local! {
     /// Cached `MRS_TRACE` check (-1 = not yet read): avoids an env lookup per
     /// trace call on the hot highlight/motion paths.
-    static TRACE_ENABLED: std::cell::Cell<i8> = std::cell::Cell::new(-1);
+    static TRACE_ENABLED: std::cell::Cell<i8> = const { std::cell::Cell::new(-1) };
 }
 
 /// Whether `MRS_TRACE` file tracing is on (env read once, then cached).
@@ -66,7 +67,7 @@ fn trace_write(msg: &str) {
 thread_local! {
     /// Set once `has('vim_starting')` has been observed false. Startup never
     /// resumes, so false is terminal and safe to cache.
-    static VIM_STARTING_DONE: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    static VIM_STARTING_DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `has('vim_starting')`, memoized: it is true only during startup and flips to
@@ -78,7 +79,7 @@ fn vim_starting() -> bool {
             return false;
         }
         let starting =
-            nvimrs::call_fn_as::<i64>("has", &Array::from_iter([Object::from("vim_starting")]))
+            nvimrs::call_fn_as::<i64>("has", &Array::from_iter([nvimrs::literal(c"vim_starting")]))
                 .unwrap_or(0)
                 != 0;
         if !starting {
@@ -88,242 +89,124 @@ fn vim_starting() -> bool {
     })
 }
 
-/// Namespace id, created lazily so highlighting works even if setup()
-/// has not run (create_namespace is idempotent by name).
-fn ns_id(state: &State) -> u32 {
-    {
-        let mp = state.matchparen.borrow();
-        if let Some(ns) = mp.ns {
-            return ns;
-        }
-    }
-    let ns = api::create_namespace("vim-matchup");
-    state.matchparen.borrow_mut().ns = Some(ns);
-    ns
-}
-
 // ---------------------------------------------------------------------------
 // Per-window matchparen state
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HighlightKey {
+    bufnr: i32,
+    tick: u32,
+    cursor: Pos,
+    mode: char,
+    patterns: u64,
+    syntax_on: bool,
+    synmaxcol: i64,
+}
+
+struct Statusline {
+    previous: String,
+    installed: String,
+}
+
+struct Highlights {
+    bufnr: i32,
+    preview: Option<Preview>,
+    statusline: Option<Statusline>,
+    match_ids: Vec<i64>,
+}
+
 #[derive(Default)]
-pub struct WinState {
-    pub timer_id: Option<i64>,
-    pub paused: bool,
-    pub pulse: Option<Instant>,
-    pub hi_time: Option<Instant>,
-    pub need_clear: bool,
-    pub last_cursor: Option<Pos>,
-    pub last_tick: Option<u32>,
-    pub old_statusline: Option<String>,
-    pub statusline_set: bool,
-    pub match_ids: Vec<i64>,
-    pub vim_winid: i64,
-    pub fade_pos: Option<Pos>,
-    pub fade_start: Option<Instant>,
-    pub fade_timer: Option<i64>,
+struct WinState {
+    timer_id: Option<i64>,
+    paused: bool,
+    pulse: Option<Instant>,
+    hi_time: Option<Instant>,
+    last: Option<HighlightKey>,
+    rendered: Option<Highlights>,
+    fade_pos: Option<Pos>,
+    fade_start: Option<Instant>,
+    fade_timer: Option<i64>,
 }
 
 #[derive(Default)]
 pub struct MatchParenState {
-    pub wins: HashMap<i32, WinState>,
-    pub ns: Option<u32>,
-}
-
-// ---------------------------------------------------------------------------
-// Setup: autocmds
-// ---------------------------------------------------------------------------
-
-pub fn setup(state: &SharedState) {
-    let ns = ns_id(state);
-    let _ = ns;
-
-    let group = match api::create_augroup(
-        "matchup_matchparen",
-        &api::opts::CreateAugroupOpts::builder().clear(true).build(),
-    ) {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-
-    let gid = group as i32;
-
-    // Native LuaRef callbacks via our own FFI layer. nvim-oxi 0.6's
-    // create_autocmd keyset predates nvim 0.13's layout, so its `.callback`
-    // registers but never fires; nvimrs::create_autocmd_cb uses the correct
-    // KeyDict_create_autocmd, so real Rust callbacks work.
-    use crate::nvimrs::create_autocmd_cb;
-    use nvim_oxi::api::types::AutocmdCallbackArgs;
-
-    let s = Rc::clone(state);
-    create_autocmd_cb(
-        &[
-            "CursorMoved",
-            "CursorMovedI",
-            "TextChanged",
-            "TextChangedI",
-            "TextChangedP",
-        ],
-        gid,
-        "*",
-        move |_a: AutocmdCallbackArgs| {
-            crate::guard("ac_highlight_deferred", || {
-                crate::with_ctx(&s, |ctx| highlight_deferred(ctx));
-            });
-            false
-        },
-    );
-
-    let s = Rc::clone(state);
-    create_autocmd_cb(&["WinEnter", "InsertLeave"], gid, "*", move |_a| {
-        crate::guard("ac_update", || {
-            crate::with_ctx(&s, |ctx| highlight(ctx, true, false));
-        });
-        false
-    });
-
-    let s = Rc::clone(state);
-    create_autocmd_cb(&["InsertEnter", "InsertChange"], gid, "*", move |_a| {
-        crate::guard("ac_update_insert", || {
-            crate::with_ctx(&s, |ctx| highlight(ctx, true, true));
-        });
-        false
-    });
-
-    let s = Rc::clone(state);
-    create_autocmd_cb(&["OptionSet"], gid, "signcolumn", move |_a| {
-        crate::guard("ac_update_signcolumn", || {
-            crate::with_ctx(&s, |ctx| highlight(ctx, true, false));
-        });
-        false
-    });
-
-    let s = Rc::clone(state);
-    create_autocmd_cb(&["WinLeave", "BufLeave"], gid, "*", move |_a| {
-        crate::guard("ac_clear", || {
-            crate::with_ctx(&s, |ctx| clear(ctx));
-        });
-        false
-    });
-
-    let s = Rc::clone(state);
-    create_autocmd_cb(
-        &["BufDelete", "BufWipeout"],
-        gid,
-        "*",
-        move |a: AutocmdCallbackArgs| {
-            crate::guard("ac_drop_buf", || {
-                s.drop_buf(a.buffer.handle());
-            });
-            false
-        },
-    );
+    wins: HashMap<i32, WinState>,
 }
 
 // ---------------------------------------------------------------------------
 // highlight
 // ---------------------------------------------------------------------------
 
-/// Port of s:matchparen.highlight (matchparen.vim:332).
-pub fn highlight(ctx: &Ctx, force_update: bool, changing_insert: bool) {
+/// Skip all buffer reads and pattern compilation when highlighting is off.
+/// Clearing must still work after an edit crosses the large-file threshold.
+pub fn highlight(state: &SharedState, force: bool, changing_insert: bool) {
+    if !state.gopts().matchparen_enabled || vim_starting() {
+        return;
+    }
+    let win = api::get_current_win().handle();
+    if crate::with_ctx(state, |ctx| highlight_in(ctx, force, changing_insert)).is_none() {
+        release_window(state, win);
+    }
+}
+
+fn highlight_in(ctx: &Ctx, force_update: bool, changing_insert: bool) {
     let g = ctx.gopts;
     let tr = |why: &str| trace_with(|| format!("HL early-out: {why}"));
-    if !g.matchparen_enabled {
-        tr("disabled");
-        return;
-    }
-    if vim_starting() {
-        tr("vim_starting");
-        return;
-    }
-    if g.matchparen_pumvisible == 0 && pumvisible() {
+    if g.matchparen_pumvisible == 0 && pumvisible(ctx.state) {
         tr("pumvisible");
         return;
     }
-    if crate::nvimrs::call_fn_as::<String>("state", &Array::from_iter([Object::from("a")]))
-        .map(|s| !s.is_empty())
-        .unwrap_or(false)
-    {
+    if crate::nvimrs::state_busy() {
         tr("state(a)");
         return;
     }
     if ctx.state.ft_matchparen_enabled(ctx.buf.handle()) == Some(false) {
-        tr("buf disabled");
+        release_window(ctx.state, ctx.win.handle());
         return;
     }
 
-    let real_mode: String = if changing_insert {
-        crate::nvimrs::get_vvar_as("insertmode").unwrap_or_else(|| "i".to_string())
+    let insert_mode;
+    let real_mode = if changing_insert {
+        insert_mode = nvimrs::Scope::Vim
+            .text("insertmode")
+            .unwrap_or_else(|| "i".to_owned());
+        insert_mode.as_str()
     } else {
-        crate::nvimrs::get_mode().unwrap_or_else(|| "n".to_string())
+        nvimrs::short_mode(&ctx.mode)
     };
-
-    let cursor = match ctx.cursor() {
-        Some(c) => c,
-        None => {
-            tr("no cursor");
-            return;
-        }
-    };
-    let tick = ctx.buf.get_changedtick().unwrap_or(0);
+    let Some(cursor) = ctx.cursor() else { return };
     let win_h = ctx.win.handle();
-
-    if !force_update {
-        let mp = ctx.state.matchparen.borrow();
-        if let Some(ws) = mp.wins.get(&win_h) {
-            if ws.last_cursor == Some(cursor) && ws.last_tick == Some(tick) {
-                tr("unchanged");
-                return;
+    // Skip parsing and arbitrary match_words expressions for positions
+    // that cannot be highlighted. Clear any previous rendering first.
+    let blocked = || {
+        if g.matchparen_nomode.contains(real_mode) {
+            return Some("nomode");
+        }
+        if ctx.synmaxcol != 0 && cursor.cnum as i64 > ctx.synmaxcol {
+            return Some("synmaxcol");
+        }
+        if matches!(real_mode, "v" | "\x16") {
+            let off = nvimrs::call_fn0_as::<Array>("getcurpos")
+                .and_then(|cp| cp.get(3).cloned())
+                .and_then(|o| i64::try_from(o).ok());
+            if off == Some(i32::MAX as i64) {
+                return Some("visual-block-eol");
             }
         }
-    }
-    {
-        let mut mp = ctx.state.matchparen.borrow_mut();
-        let ws = mp.wins.entry(win_h).or_default();
-        ws.last_cursor = Some(cursor);
-        ws.last_tick = Some(tick);
-    }
-
-    ctx.state.perf.tic("matchparen.highlight");
-
-    // request eventual clearing of stale matches (fade level 0)
-    let mut token_save_pos: Option<Pos> = None;
-    fade(ctx, 0, None, &mut token_save_pos);
-
-    // mode blacklist
-    if g.matchparen_nomode.contains(&real_mode) {
-        tr("nomode");
-        return;
-    }
-
-    // visual-block EOL guard: getcurpos()[4] (off) at INT_MAX while in
-    // visual / visual-block mode means the cursor sits past the line end.
-    {
-        let cp: Array = crate::nvimrs::call_fn0_as("getcurpos").unwrap_or_else(Array::new);
-        let v: Vec<Object> = cp.into_iter().collect();
-        let off = v
-            .get(3)
-            .cloned()
-            .and_then(|o| i64::try_from(o).ok())
-            .unwrap_or(0);
-        let m: String = crate::nvimrs::get_mode().unwrap_or_default();
-        if off == 2147483647 && (m == "v" || m == "\x16") {
-            tr("visual-block-eol");
-            return;
+        nvimrs::call_fn_as::<i64>(
+            "foldclosed",
+            &Array::from_iter([Object::from(cursor.lnum as i64)]),
+        )
+        .is_some_and(|line| line >= 0)
+        .then_some("foldclosed")
+    };
+    if let Some(reason) = blocked() {
+        if let Some(ws) = ctx.state.matchparen.borrow_mut().wins.get_mut(&win_h) {
+            ws.last = None;
         }
-    }
-    if crate::nvimrs::call_fn_as::<i64>(
-        "foldclosed",
-        &Array::from_iter([Object::from(cursor.lnum as i64)]),
-    )
-    .unwrap_or(-1)
-        > -1
-    {
-        tr("foldclosed");
-        return;
-    }
-    if ctx.synmaxcol != 0 && cursor.cnum as i64 > ctx.synmaxcol {
-        tr("synmaxcol");
+        fade(ctx, 0, None, &mut None);
+        tr(reason);
         return;
     }
 
@@ -333,22 +216,77 @@ pub fn highlight(ctx: &Ctx, force_update: bool, changing_insert: bool) {
     } else {
         ctx.state
             .ft_matchparen_timeout(ctx.buf.handle())
-            .unwrap_or(g.matchparen_timeout as i64) as f64
+            .map_or(g.matchparen_timeout, |ms| ms as f64)
     };
-    ctx.state.perf.timeout_start(timeout);
+    ctx.timeout_start(timeout);
+    let compiled = ctx.compiled();
+    if ctx.stale() {
+        return;
+    }
+    // A raw expression can depend on arbitrary state outside the buffer.
+    let cacheable = !matches!(compiled.skip, crate::skip::SkipKind::Raw { .. });
+    let key = HighlightKey {
+        bufnr: ctx.buf.handle(),
+        tick: ctx.lines.tick,
+        cursor,
+        mode: real_mode.chars().next().unwrap_or('n'),
+        patterns: compiled.src_hash,
+        syntax_on: ctx.syntax_on,
+        synmaxcol: ctx.synmaxcol,
+    };
+    {
+        let mut mp = ctx.state.matchparen.borrow_mut();
+        let ws = mp.wins.entry(win_h).or_default();
+        if cacheable && !force_update && ws.last == Some(key) {
+            tr("unchanged");
+            return;
+        }
+        // When only the cursor moves within one token, fade can reuse the
+        // existing rendering. Other changes may change its matching list.
+        if force_update
+            || !cacheable
+            || ws
+                .last
+                .is_none_or(|last| HighlightKey { cursor, ..last } != key)
+        {
+            ws.fade_pos = None;
+        }
+        ws.last = cacheable.then_some(key);
+    }
+
+    let timer = ctx.state.perf.tic("matchparen.highlight");
+
+    // request eventual clearing of stale matches (fade level 0)
+    let mut token_save_pos: Option<Pos> = None;
+    fade(ctx, 0, None, &mut token_save_pos);
+
+    // A partial result is never a singleton or a cacheable miss. Retry on
+    // the next highlight event even if the cursor has not moved.
+    let cancelled = || {
+        if !ctx.cancelled() {
+            return false;
+        }
+        if let Some(ws) = ctx.state.matchparen.borrow_mut().wins.get_mut(&win_h) {
+            ws.last = None;
+            ws.fade_pos = None;
+        }
+        tr("cancelled");
+        true
+    };
 
     let mut o = GetDelimOpts::new(Direction::Current, SideQuery::BothAll);
     o.insertmode = insertmode;
     o.stopline = g.matchparen_stopline;
     o.highlighting = true;
-    let current = match engine::get_delim_multi(ctx, &o) {
-        Some(d) => d,
-        None => {
-            tr("no current delim");
-            return;
-        }
+    let current = engine::get_delim_multi(ctx, &o);
+    if cancelled() {
+        return;
+    }
+    let Some(current) = current else {
+        tr("no current delim");
+        return;
     };
-    ctx.state.perf.toc("matchparen.highlight", "get_current");
+    timer.toc("get_current");
 
     let ml = engine::get_matching(
         ctx,
@@ -358,7 +296,10 @@ pub fn highlight(ctx: &Ctx, force_update: bool, changing_insert: bool) {
             highlighting: true,
         },
     );
-    ctx.state.perf.toc("matchparen.highlight", "get_matching");
+    timer.toc("get_matching");
+    if cancelled() {
+        return;
+    }
     if ml.is_empty() {
         tr("empty matching list");
         return;
@@ -380,31 +321,35 @@ pub fn highlight(ctx: &Ctx, force_update: bool, changing_insert: bool) {
 
     {
         let mut mp = ctx.state.matchparen.borrow_mut();
-        mp.wins.entry(win_h).or_default().need_clear = true;
-    }
-
-    // off-screen matches
-    let method = g.matchparen_offscreen_method.clone();
-    if !method.is_empty() && method != "none" && !current.skip {
-        let scrolling = offscreen_scrolling_disabled(ctx);
-        let win_height: i64 = ctx.win.get_height().unwrap_or(0) as i64;
-        if !scrolling && win_height > 0 {
-            do_offscreen(ctx, &ml, &current, &method);
-        }
+        let ws = mp.wins.entry(win_h).or_default();
+        ws.rendered = Some(Highlights {
+            bufnr: ctx.buf.handle(),
+            preview: None,
+            statusline: None,
+            match_ids: Vec::new(),
+        });
+        ws.hi_time = Some(Instant::now());
     }
 
     trace_with(|| format!("HL rendering {} delims", ml.len()));
     // pass the seed's list entry: its match_index is the list position,
     // while `current` (from get_current) still has match_index 0
-    let seed_entry = ml.delims[ml.seed_index()].clone();
-    add_matches(ctx, &ml, Some(&seed_entry));
+    add_matches(ctx, &ml, ml.delims.get(ml.seed_index()));
 
     if g.matchparen_hi_background {
         highlight_background(ctx, &ml);
     }
 
     fade(ctx, 2, Some(pos), &mut token_save_pos);
-    ctx.state.perf.toc("matchparen.highlight", "end");
+    // Publish the preview last. A User handler can clear the rendering
+    // synchronously, including the extmarks and background just installed.
+    if g.matchparen_offscreen_method == "status"
+        && !current.skip
+        && ml.open().lnum != ml.close().lnum
+    {
+        do_offscreen(ctx, &ml);
+    }
+    timer.toc("end");
 }
 
 /// matchparen.offscreen.scrolloff handling (matchparen.vim:474). The config
@@ -414,29 +359,25 @@ fn offscreen_scrolling_disabled(ctx: &Ctx) -> bool {
     if ctx.gopts.matchparen_offscreen_scrolloff == 0 {
         return false;
     }
-    let line = |expr: &str| -> i64 {
-        nvimrs::call_fn_as("line", &Array::from_iter([Object::from(expr)])).unwrap_or(0)
+    let line = |expr| -> i64 {
+        nvimrs::call_fn_as("line", &Array::from_iter([nvimrs::literal(expr)])).unwrap_or(0)
     };
     let wh: i64 = ctx.win.get_height().unwrap_or(0) as i64;
     let scrolloff: i64 = nvimrs::get_option_as("scrolloff", 0, ctx.win.handle()).unwrap_or(0);
     let cur = ctx.cursor().map(|p| p.lnum as i64).unwrap_or(0);
-    let wdollar = line("w$");
+    let wdollar = line(c"w$");
     // line("$") is the buffer line count, already held in the snapshot
     // (Lines::total == nvim_buf_line_count), so read it with zero FFI.
     let last = ctx.lines.total as i64;
-    let w0 = line("w0");
+    let w0 = line(c"w0");
     wh > 2 * scrolloff && ((cur == wdollar - scrolloff && last != wdollar) || cur == w0 + scrolloff)
 }
 
-fn pumvisible() -> bool {
+fn pumvisible(state: &State) -> bool {
     if nvimrs::call_fn0_as::<i64>("pumvisible").unwrap_or(0) != 0 {
         return true;
     }
-    // nvim-cmp visibility (arbitrary Lua, evaluated through vim's `luaeval`).
-    let lua = "(function() local ok, cmp = pcall(require, 'cmp') \
-               if ok and type(cmp.visible) == 'function' then return cmp.visible() \
-               else return false end end)()";
-    nvimrs::call_fn_as("luaeval", &Array::from_iter([Object::from(lua)])).unwrap_or(false)
+    crate::lua::cmp_visible(state)
 }
 
 /// Port of s:matchparen.fade (matchparen.vim:206). Returns true when
@@ -446,7 +387,7 @@ fn fade(ctx: &Ctx, level: i32, pos: Option<Pos>, token_save_pos: &mut Option<Pos
     let win_h = ctx.win.handle();
     if !ctx.gopts.matchparen_deferred || fade_time <= 0 {
         if level <= 0 {
-            clear(ctx);
+            clear_rendered(ctx.state, win_h);
         }
         return false;
     }
@@ -455,7 +396,7 @@ fn fade(ctx: &Ctx, level: i32, pos: Option<Pos>, token_save_pos: &mut Option<Pos
     match level {
         0 => {
             *token_save_pos = ws.fade_pos.take();
-            if !ws.need_clear {
+            if ws.rendered.is_none() {
                 if let Some(tid) = ws.fade_timer {
                     timer_pause(tid, true);
                 }
@@ -469,7 +410,7 @@ fn fade(ctx: &Ctx, level: i32, pos: Option<Pos>, token_save_pos: &mut Option<Pos
                     timer_pause(tid, true);
                 }
                 drop(mp);
-                clear(ctx);
+                clear_rendered(ctx.state, win_h);
                 false
             } else {
                 ws.fade_pos = Some(p);
@@ -482,9 +423,8 @@ fn fade(ctx: &Ctx, level: i32, pos: Option<Pos>, token_save_pos: &mut Option<Pos
                 ws.fade_pos = Some(p);
                 ws.fade_start = Some(Instant::now());
                 if ws.fade_timer.is_none() {
-                    if let Ok(tid) = timer_start(fade_time, "matchup#rs#fade_timer_cb") {
+                    if let Ok(tid) = timer_start(ctx.state, fade_time, |t| &t.fade) {
                         ws.fade_timer = Some(tid);
-                        timer_pause(tid, true);
                     }
                 } else if let Some(tid) = ws.fade_timer {
                     timer_pause(tid, false);
@@ -500,20 +440,21 @@ fn fade(ctx: &Ctx, level: i32, pos: Option<Pos>, token_save_pos: &mut Option<Pos
 // ---------------------------------------------------------------------------
 
 /// Port of s:matchparen.highlight_deferred (matchparen.vim:293).
-pub fn highlight_deferred(ctx: &Ctx) {
-    let deferred = ctx.gopts.matchparen_deferred;
-    if !deferred {
-        highlight(ctx, false, false);
+pub fn highlight_deferred(state: &SharedState) {
+    let g = state.gopts();
+    if !g.matchparen_enabled {
         return;
     }
-    let win_h = ctx.win.handle();
-    let show_delay = ctx.gopts.matchparen_deferred_show_delay;
-    let mut mp = ctx.state.matchparen.borrow_mut();
+    if !g.matchparen_deferred || g.matchparen_deferred_show_delay <= 0 {
+        highlight(state, false, false);
+        return;
+    }
+    let win_h = api::get_current_win().handle();
+    let show_delay = g.matchparen_deferred_show_delay;
+    let mut mp = state.matchparen.borrow_mut();
     let ws = mp.wins.entry(win_h).or_default();
     if ws.timer_id.is_none() {
-        // win_getid() is the current window's handle, which is ctx.win here.
-        ws.vim_winid = win_h as i64;
-        match timer_start(show_delay, "matchup#rs#timer_cb") {
+        match timer_start(state, show_delay, |t| &t.show) {
             Ok(tid) => {
                 ws.timer_id = Some(tid);
                 ws.paused = false;
@@ -527,18 +468,22 @@ pub fn highlight_deferred(ctx: &Ctx) {
             timer_pause(tid, false);
         }
         ws.paused = false;
-        ws.hi_time = ws.pulse;
     }
 }
 
-// Timers are driven through the native nvim_call_function binding (the oxi
-// call_function is ABI-broken on 0.13-dev). The callback is the vimscript
-// shim `matchup#rs#timer_cb`, which re-enters timer_callback below.
-
-fn timer_start(delay_ms: i64, cb: &str) -> std::result::Result<i64, ()> {
-    let opts = Dictionary::from_iter([("repeat", Object::from(-1i64))]);
-    let args = Array::from_iter([Object::from(delay_ms), Object::from(cb), Object::from(opts)]);
-    nvimrs::call_fn_as::<i64>("timer_start", &args).ok_or(())
+/// Repeat until paused by the callback. The same native Rust handler can
+/// be shared by every window without allocating another callback.
+fn timer_start(
+    state: &State,
+    delay_ms: i64,
+    select: fn(&crate::lua::Runtime) -> &mlua::Function,
+) -> Result<i64, ()> {
+    let rt = state.runtime.get().ok_or(())?;
+    rt.funcs
+        .call_function::<i64>("timer_start", (delay_ms, select(rt), &rt.repeat))
+        .ok()
+        .filter(|&id| id >= 0)
+        .ok_or(())
 }
 
 fn timer_pause(tid: i64, pause: bool) {
@@ -548,25 +493,18 @@ fn timer_pause(tid: i64, pause: bool) {
 }
 
 /// Vim timer callback (deferred debounce), port of s:timer_callback
-/// (matchparen.vim:173). Invoked via the matchup#rs#timer_cb shim.
+/// (matchparen.vim:173).
 pub fn timer_callback(state: &SharedState, tid: i64) {
-    let owner = {
-        let mp = state.matchparen.borrow();
-        mp.wins
-            .iter()
-            .find(|(_, ws)| ws.timer_id == Some(tid))
-            .map(|(h, ws)| (*h, ws.vim_winid))
-    };
-    let (win_h, vim_winid) = match owner {
-        Some(o) => o,
-        None => return,
-    };
-    let cur_winid: i64 = api::get_current_win().handle() as i64;
-    if cur_winid != vim_winid {
+    let win_h = api::get_current_win().handle();
+    if state
+        .matchparen
+        .borrow()
+        .wins
+        .get(&win_h)
+        .and_then(|ws| ws.timer_id)
+        != Some(tid)
+    {
         timer_pause(tid, true);
-        if let Some(ws) = state.matchparen.borrow_mut().wins.get_mut(&win_h) {
-            ws.paused = true;
-        }
         return;
     }
 
@@ -584,7 +522,7 @@ pub fn timer_callback(state: &SharedState, tid: i64) {
                     .unwrap_or(f64::MAX);
                 if elapsed >= show_delay {
                     Some(1u8)
-                } else if ws.need_clear {
+                } else if ws.rendered.is_some() {
                     let helapsed = ws
                         .hi_time
                         .map(|p| p.elapsed().as_secs_f64() * 1000.0)
@@ -608,10 +546,13 @@ pub fn timer_callback(state: &SharedState, tid: i64) {
             if let Some(ws) = state.matchparen.borrow_mut().wins.get_mut(&win_h) {
                 ws.paused = true;
             }
-            crate::with_ctx(state, |ctx| highlight(ctx, false, false));
+            highlight(state, false, false);
         }
         Some(2) => {
-            crate::with_ctx(state, |ctx| clear(ctx));
+            clear_rendered(state, win_h);
+            if let Some(ws) = state.matchparen.borrow_mut().wins.get_mut(&win_h) {
+                ws.last = None;
+            }
         }
         _ => {}
     }
@@ -619,69 +560,84 @@ pub fn timer_callback(state: &SharedState, tid: i64) {
 
 /// Fade timer callback (matchparen.vim:273).
 pub fn fade_timer_callback(state: &SharedState, tid: i64) {
-    let owner = {
+    let win_h = api::get_current_win().handle();
+    let fade_time = state.gopts().matchparen_deferred_fade_time as f64;
+    let active = {
         let mp = state.matchparen.borrow();
         mp.wins
-            .iter()
-            .find(|(_, ws)| ws.fade_timer == Some(tid))
-            .map(|(h, ws)| (*h, ws.vim_winid))
+            .get(&win_h)
+            .filter(|ws| ws.fade_timer == Some(tid) && ws.rendered.is_some())
+            .and_then(|ws| ws.fade_start)
     };
-    let (win_h, vim_winid) = match owner {
-        Some(o) => o,
-        None => return,
-    };
-    let cur_winid: i64 = api::get_current_win().handle() as i64;
-    if cur_winid != vim_winid {
-        timer_pause(tid, true);
-        return;
-    }
-    let fade_time = state.gopts().matchparen_deferred_fade_time as f64;
-    let do_clear = {
-        let mp = state.matchparen.borrow();
-        match mp.wins.get(&win_h) {
-            Some(ws) => match (ws.fade_start, ws.need_clear) {
-                (Some(start), true) => start.elapsed().as_secs_f64() * 1000.0 >= fade_time,
-                _ => false,
-            },
-            None => false,
+    if let Some(start) = active {
+        if start.elapsed().as_secs_f64() * 1000.0 < fade_time {
+            return;
         }
-    };
-    if do_clear {
-        crate::with_ctx(state, |ctx| clear(ctx));
-        timer_pause(tid, true);
+        clear_rendered(state, win_h);
+    }
+    timer_pause(tid, true);
+}
+
+// Clearing needs no matching context. Take the old state before restoring
+// options or invoking User autocmds, both of which can re-enter the plugin.
+fn clear_rendered(state: &State, win_h: i32) {
+    let old = state
+        .matchparen
+        .borrow_mut()
+        .wins
+        .get_mut(&win_h)
+        .and_then(|ws| ws.rendered.take());
+    if let Some(old) = old {
+        old.clear(state, win_h);
     }
 }
 
-// ---------------------------------------------------------------------------
-// clear
-// ---------------------------------------------------------------------------
+impl Highlights {
+    fn clear(self, state: &State, win_h: i32) {
+        let mut buf = api::Buffer::from(self.bufnr);
+        let _ = buf.clear_namespace(
+            state.runtime.get().expect("initialized plugin").namespace,
+            ..,
+        );
+        for id in self.match_ids {
+            let args = Array::from_iter([Object::from(id), Object::from(win_h as i64)]);
+            let _ = nvimrs::call_fn_as::<i64>("matchdelete", &args);
+        }
+        if let Some(status) = self.statusline {
+            // Respect a statusline set by the user while the preview was visible.
+            if nvimrs::local_option_string("statusline", win_h).as_ref() == Some(&status.installed)
+            {
+                nvimrs::set_option_local("statusline", win_h, &status.previous);
+            }
+            crate::lua::user_event(state, "MatchupOffscreenLeave");
+        }
+    }
+}
 
-/// Port of s:matchparen.clear (matchparen.vim:135).
-pub fn clear(ctx: &Ctx) {
-    let win_h = ctx.win.handle();
-    let ns = Some(ns_id(ctx.state));
-    let match_ids: Vec<i64> = {
-        let mut mp = ctx.state.matchparen.borrow_mut();
-        let ws = mp.wins.entry(win_h).or_default();
-        std::mem::take(&mut ws.match_ids)
-    };
-    for id in match_ids {
-        let _ = nvimrs::call_fn_as::<i64>("matchdelete", &Array::from_iter([Object::from(id)]));
+fn stop_timer(tid: i64) {
+    let _ = nvimrs::call_fn_as::<i64>("timer_stop", &Array::from_iter([Object::from(tid)]));
+}
+
+pub(crate) fn release_window(state: &State, win_h: i32) {
+    let ws = state.matchparen.borrow_mut().wins.remove(&win_h);
+    if let Some(ws) = ws {
+        for tid in [ws.timer_id, ws.fade_timer].into_iter().flatten() {
+            stop_timer(tid);
+        }
+        if let Some(old) = ws.rendered {
+            old.clear(state, win_h);
+        }
     }
-    if let Some(ns) = ns {
-        let mut buf = ctx.buf.clone();
-        let _ = buf.clear_namespace(ns, ..);
-    }
-    let old = {
-        let mut mp = ctx.state.matchparen.borrow_mut();
-        let ws = mp.wins.entry(win_h).or_default();
-        ws.need_clear = false;
-        ws.statusline_set = false;
-        ws.old_statusline.take()
-    };
-    if let Some(old) = old {
-        nvimrs::set_option_local("statusline", win_h, &old);
-        nvimrs::exec_user_autocmd("MatchupOffscreenLeave");
+}
+
+pub fn clear(state: &State) {
+    release_window(state, api::get_current_win().handle());
+}
+
+pub fn reset(state: &State) {
+    let wins: Vec<_> = state.matchparen.borrow().wins.keys().copied().collect();
+    for h in wins {
+        release_window(state, h);
     }
 }
 
@@ -697,70 +653,75 @@ fn wordish(d: &Delim) -> bool {
 
 /// Port of s:add_matches (matchparen.vim:1188), nvim >= 0.5 path.
 pub fn add_matches(ctx: &Ctx, ml: &MatchingList, current: Option<&Delim>) {
-    let ns = ns_id(ctx.state);
-    let sarg = |s: &str| Array::from_iter([Object::from(s)]);
-    let mwc: String =
-        if nvimrs::call_fn_as::<i64>("hlexists", &sarg("MatchWordCur")).unwrap_or(0) != 0 {
-            "MatchWordCur".to_string()
+    let ns = ctx
+        .state
+        .runtime
+        .get()
+        .expect("initialized plugin")
+        .namespace;
+    let sarg = |s| Array::from_iter([nvimrs::literal(s)]);
+    let mwc = || {
+        if nvimrs::call_fn_as::<i64>("hlexists", &sarg(c"MatchWordCur")).unwrap_or(0) != 0 {
+            return c"MatchWordCur";
+        }
+        let mw = nvimrs::call_fn_as::<i64>("hlID", &sarg(c"MatchWord")).unwrap_or(0);
+        let trans = nvimrs::call_fn_as::<i64>("synIDtrans", &Array::from_iter([Object::from(mw)]))
+            .unwrap_or(0);
+        let mp = nvimrs::call_fn_as::<i64>("hlID", &sarg(c"MatchParen")).unwrap_or(0);
+        if trans == mp {
+            c"MatchParenCur"
         } else {
-            let mw = nvimrs::call_fn_as::<i64>("hlID", &sarg("MatchWord")).unwrap_or(0);
-            let mw_trans =
-                nvimrs::call_fn_as::<i64>("synIDtrans", &Array::from_iter([Object::from(mw)]))
-                    .unwrap_or(0);
-            let mp = nvimrs::call_fn_as::<i64>("hlID", &sarg("MatchParen")).unwrap_or(0);
-            if mw_trans == mp {
-                "MatchParenCur".to_string()
-            } else {
-                "MatchWord".to_string()
-            }
-        };
+            c"MatchWord"
+        }
+    };
 
-    let mut buf = ctx.buf.clone();
+    let buf = ctx.buf.handle();
     for corr in &ml.delims {
-        if corr.match_.is_empty() && !ctx.gopts.ts_disable_virtual_text {
+        if corr.match_.is_empty() {
+            if ctx.gopts.ts_disable_virtual_text {
+                continue;
+            }
             // empty-match sentinel: render as virtual text like the
             // treesitter scope-end marker (matchparen.vim:1210-1221).
             let open_match = ml.delims.first().map(|d| d.match_.as_str()).unwrap_or("");
-            let group: String =
-                if nvimrs::call_fn_as::<i64>("hlexists", &sarg("MatchupVirtualText")).unwrap_or(0)
-                    != 0
-                {
-                    "MatchupVirtualText".to_string()
-                } else {
-                    "Normal".to_string()
-                };
+            let group = if nvimrs::call_fn_as::<i64>("hlexists", &sarg(c"MatchupVirtualText"))
+                .unwrap_or(0)
+                != 0
+            {
+                c"MatchupVirtualText"
+            } else {
+                c"Normal"
+            };
             let text = format!(" {} {}", ctx.gopts.matchparen_end_sign, open_match);
-            let opts = nvim_oxi::api::opts::SetExtmarkOpts::builder()
-                .virt_text(vec![(text, group.as_str())])
-                .virt_text_pos(ExtmarkVirtTextPosition::Overlay)
-                .build();
-            let _ = nvimrs::set_extmark(
-                buf.handle(),
+            nvimrs::add_overlay(
+                buf,
                 ns,
+                group,
                 corr.lnum.saturating_sub(1),
                 corr.cnum.saturating_sub(1),
-                &opts,
+                &text,
             );
             continue;
         }
-        let group: &str = match current {
+        let group = match current {
             Some(cur) if corr.match_index == cur.match_index => {
                 if wordish(corr) {
-                    mwc.as_str()
+                    mwc()
                 } else {
-                    "MatchParenCur"
+                    c"MatchParenCur"
                 }
             }
             _ => {
                 if wordish(corr) {
-                    "MatchWord"
+                    c"MatchWord"
                 } else {
-                    "MatchParen"
+                    c"MatchParen"
                 }
             }
         };
         let c0 = corr.cnum.saturating_sub(1);
-        let _ = buf.add_highlight(
+        nvimrs::add_highlight(
+            buf,
             ns,
             group,
             corr.lnum.saturating_sub(1),
@@ -780,10 +741,7 @@ fn highlight_background(ctx: &Ctx, ml: &MatchingList) {
         return;
     }
     let (l1, c1) = (open.lnum, open.cnum);
-    let (l2, c2) = (
-        close.lnum,
-        close.cnum + close.match_.len().saturating_sub(1),
-    );
+    let (l2, c2) = (close.lnum, close.end_pos().cnum);
     if l1 == l2 && c1 > c2 {
         return;
     }
@@ -800,18 +758,21 @@ fn highlight_background(ctx: &Ctx, ml: &MatchingList) {
             c2 + 1
         )
     };
-    let args = Array::from_iter([
-        Object::from("MatchBackground"),
-        Object::from(pat.as_str()),
-        Object::from(-1i64),
-    ]);
-    if let Some(id) = nvimrs::call_fn_as::<i64>("matchadd", &args) {
+    let Some(rt) = ctx.state.runtime.get() else {
+        return;
+    };
+    if let Ok(id) = rt
+        .funcs
+        .call_function::<i64>("matchadd", ("MatchBackground", pat, -1))
+    {
         let mut mp = ctx.state.matchparen.borrow_mut();
-        mp.wins
-            .entry(ctx.win.handle())
-            .or_default()
-            .match_ids
-            .push(id);
+        if let Some(rendered) = mp
+            .wins
+            .get_mut(&ctx.win.handle())
+            .and_then(|ws| ws.rendered.as_mut())
+        {
+            rendered.match_ids.push(id);
+        }
     }
 }
 
@@ -819,105 +780,92 @@ fn highlight_background(ctx: &Ctx, ml: &MatchingList) {
 // offscreen 'status' method
 // ---------------------------------------------------------------------------
 
-/// Port of s:do_offscreen (matchparen.vim:538).
-fn do_offscreen(ctx: &Ctx, ml: &MatchingList, current: &Delim, method: &str) {
-    let _ = current;
-    let w0: i64 = nvimrs::call_fn_as("line", &Array::from_iter([Object::from("w0")])).unwrap_or(1);
-    let wdollar: i64 =
-        nvimrs::call_fn_as("line", &Array::from_iter([Object::from("w$")])).unwrap_or(i64::MAX);
+/// Track both endpoints so a scroll can reveal a preview as well as hide it.
+/// The displayed text depends on window width only while a preview is visible.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Preview {
+    open: usize,
+    close: usize,
+    target: Option<usize>,
+    width: u32,
+}
 
-    let open = ml.open();
-    let close = ml.close();
-    let mut offscreen: Option<&Delim> = None;
-    if (open.lnum as i64) < w0 {
-        offscreen = Some(open);
+impl Preview {
+    fn current(win: &api::Window, open: usize, close: usize) -> Option<Self> {
+        let line =
+            |expr| nvimrs::call_fn_as::<usize>("line", &Array::from_iter([nvimrs::literal(expr)]));
+        let target = if close > line(c"w$")? {
+            Some(close)
+        } else if open < line(c"w0")? {
+            Some(open)
+        } else {
+            None
+        };
+        let width = if target.is_some() {
+            win.get_width().ok()?
+        } else {
+            0
+        };
+        Some(Self {
+            open,
+            close,
+            target,
+            width,
+        })
     }
-    if (close.lnum as i64) > wdollar {
-        // prefer to show close
-        offscreen = Some(close);
+}
+
+pub(crate) fn refresh_viewport(state: &SharedState) {
+    let win = api::get_current_win();
+    let preview = state
+        .matchparen
+        .borrow()
+        .wins
+        .get(&win.handle())
+        .and_then(|ws| ws.rendered.as_ref()?.preview);
+    let Some(previous) = preview else { return };
+    if Preview::current(&win, previous.open, previous.close).is_some_and(|now| now != previous) {
+        highlight(state, true, false);
     }
-    let offscreen = match offscreen {
-        Some(o) => o,
-        None => return,
+}
+
+fn do_offscreen(ctx: &Ctx, ml: &MatchingList) {
+    let Some(preview) = Preview::current(&ctx.win, ml.open().lnum, ml.close().lnum) else {
+        return;
     };
-
-    match method {
-        "status" => do_offscreen_statusline(ctx, ml, offscreen, false),
-        "status_manual" => do_offscreen_statusline(ctx, ml, offscreen, true),
-        _ => {} // 'popup' is not implemented in the Rust port
+    let win_h = ctx.win.handle();
+    {
+        let mut mp = ctx.state.matchparen.borrow_mut();
+        let Some(rendered) = mp.wins.get_mut(&win_h).and_then(|ws| ws.rendered.as_mut()) else {
+            return;
+        };
+        rendered.preview = Some(preview);
     }
-}
-
-/// Create (once) the paused 50ms scroll-refresh timer; the id is held in Rust
-/// state (replaces vimscript `s:scroll_timer`).
-fn ensure_scroll_timer(state: &State) -> bool {
-    if state.scroll_timer().is_some() {
-        return true;
+    let Some(target) = preview.target else { return };
+    if offscreen_scrolling_disabled(ctx) || ctx.win.get_height().unwrap_or(0) == 0 {
+        return;
     }
-    let opts = Dictionary::from_iter([("repeat", Object::from(-1i64))]);
-    let args = Array::from_iter([
-        Object::from(50i64),
-        Object::from("matchup#rs#scroll_callback"),
-        Object::from(opts),
-    ]);
-    match nvimrs::call_fn_as::<i64>("timer_start", &args) {
-        Some(tid) => {
-            let p = Array::from_iter([Object::from(tid), Object::from(1i64)]);
-            let _ = nvimrs::call_fn_as::<i64>("timer_pause", &p);
-            state.set_scroll_timer(Some(tid));
-            true
-        }
-        None => false,
+    let offscreen = if target == preview.close {
+        ml.close()
+    } else {
+        ml.open()
+    };
+    let (sl, _) = status_str(ctx, ml, offscreen, false);
+    let Some(previous) = nvimrs::local_option_string("statusline", win_h) else {
+        return;
+    };
+    {
+        let mut mp = ctx.state.matchparen.borrow_mut();
+        let Some(rendered) = mp.wins.get_mut(&win_h).and_then(|ws| ws.rendered.as_mut()) else {
+            return;
+        };
+        rendered.statusline = Some(Statusline {
+            previous,
+            installed: sl.clone(),
+        });
     }
-}
-
-/// Timer callback (via the `matchup#rs#scroll_callback` shim): pause and
-/// re-highlight now that the offscreen line has scrolled into view.
-pub fn scroll_callback(state: &SharedState, tid: i64) {
-    let p = Array::from_iter([Object::from(tid), Object::from(1i64)]);
-    let _ = nvimrs::call_fn_as::<i64>("timer_pause", &p);
-    crate::with_ctx(state, |ctx| highlight(ctx, true, false));
-}
-
-/// Statusline `%{matchup#rs#scroll_update(N)}` hook: unpause the timer when the
-/// offscreen line scrolls into view. Returns '' (the statusline value).
-pub fn scroll_update(state: &State, lnum: i64) -> String {
-    if let Some(tid) = state.scroll_timer() {
-        let w0: i64 =
-            nvimrs::call_fn_as("line", &Array::from_iter([Object::from("w0")])).unwrap_or(0);
-        let wd: i64 =
-            nvimrs::call_fn_as("line", &Array::from_iter([Object::from("w$")])).unwrap_or(0);
-        if w0 <= lnum && lnum <= wd {
-            let p = Array::from_iter([Object::from(tid), Object::from(0i64)]);
-            let _ = nvimrs::call_fn_as::<i64>("timer_pause", &p);
-        }
-    }
-    String::new()
-}
-
-fn do_offscreen_statusline(ctx: &Ctx, ml: &MatchingList, offscreen: &Delim, manual: bool) {
-    let (mut sl, lnum) = status_str(ctx, ml, offscreen, manual);
-    // scroll refresh: re-highlight once the offscreen line scrolls into
-    // view (matchparen.vim:574-576). The timer id lives in Rust state.
-    if !manual {
-        if ensure_scroll_timer(ctx.state) {
-            sl.push_str(&format!("%{{matchup#rs#scroll_update({lnum})}}"));
-        }
-    }
-    if !manual {
-        let win_h = ctx.win.handle();
-        {
-            let mut mp = ctx.state.matchparen.borrow_mut();
-            let ws = mp.wins.entry(win_h).or_default();
-            if !ws.statusline_set {
-                let old: String =
-                    nvimrs::get_option_local_as("statusline", win_h).unwrap_or_default();
-                ws.old_statusline = Some(old);
-                ws.statusline_set = true;
-            }
-        }
-        nvimrs::set_option_local("statusline", win_h, sl.as_str());
-        nvimrs::exec_user_autocmd("MatchupOffscreenEnter");
+    if nvimrs::set_option_local("statusline", win_h, &sl) {
+        crate::lua::user_event(ctx.state, "MatchupOffscreenEnter");
     }
 }
 
@@ -963,7 +911,7 @@ fn status_adjust(ctx: &Ctx, ml: &MatchingList, offscreen: &Delim) -> isize {
 }
 
 fn isclike(buf: i32) -> bool {
-    let ft: String = nvimrs::get_option_as("filetype", buf, 0).unwrap_or_default();
+    let ft: String = nvimrs::option_string("filetype", buf, 0).unwrap_or_default();
     let first = ft.split('.').next().unwrap_or("");
     matches!(
         first,
@@ -982,30 +930,25 @@ fn isclike(buf: i32) -> bool {
 }
 
 /// Port of s:format_gutter (matchparen.vim:1016).
-fn format_gutter(ctx: &Ctx, lnum: usize, noshowdir: bool) -> String {
+fn format_gutter(ctx: &Ctx, lnum: usize) -> (String, usize) {
     let win = ctx.win.handle();
     // 'number'/'relativenumber' are *boolean* options: nvim returns a Boolean
     // Object, so they must be read as bool. Reading them as i64 fails the
     // FromObject conversion and silently yields 0/false, which would drop the
     // gutter's line-number column. 'numberwidth' is a genuine integer option.
     let opt_i = |name: &str| -> i64 { nvimrs::get_option_as(name, 0, win).unwrap_or(0) };
-    let opt_b = |name: &str| -> bool {
-        nvimrs::get_option_as::<bool>(name, 0, win).unwrap_or(false)
-    };
+    let opt_b =
+        |name: &str| -> bool { nvimrs::get_option_as::<bool>(name, 0, win).unwrap_or(false) };
     let wincol: i64 = nvimrs::call_fn0_as("wincol").unwrap_or(1);
     let virtcol: i64 =
-        nvimrs::call_fn_as("virtcol", &Array::from_iter([Object::from(".")])).unwrap_or(1);
+        nvimrs::call_fn_as("virtcol", &Array::from_iter([nvimrs::literal(c".")])).unwrap_or(1);
     let mut padding = wincol - virtcol;
+    let mut cells = 0;
     let number = opt_b("number");
     let relativenumber = opt_b("relativenumber");
     let numberwidth = opt_i("numberwidth");
-    // strlen() is a byte count; String::len() matches.
-    let lastlinelen: i64 =
-        nvimrs::call_fn_as::<String>("getline", &Array::from_iter([Object::from("$")]))
-            .map(|s| s.len() as i64)
-            .unwrap_or(0);
     // &foldcolumn is a string option; vim coerces it numerically ("2"->2, "auto"->0).
-    let foldcolumn: i64 = nvimrs::get_option_as::<String>("foldcolumn", 0, win)
+    let foldcolumn: i64 = nvimrs::option_string("foldcolumn", 0, win)
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
     let foldlevel: i64 =
@@ -1019,14 +962,22 @@ fn format_gutter(ctx: &Ctx, lnum: usize, noshowdir: bool) -> String {
     let direction = lnum < curline;
 
     if number || relativenumber {
-        let nw = lastlinelen.max(numberwidth - 1).max(0) as usize;
+        // 'numberwidth' includes a separator. The minimum width depends
+        // on the number of lines, never on the contents of the last line.
+        let nw = ctx
+            .lines
+            .total
+            .to_string()
+            .len()
+            .max((numberwidth - 1).max(0) as usize);
+        cells += nw + 1;
         let linenr = if relativenumber {
             (lnum as i64 - curline as i64).abs()
         } else {
             lnum as i64
         };
         sl = format!("{linenr:>nw$}");
-        if direction && !noshowdir {
+        if direction {
             sl = format!("%#Search#{sl}∆%#Normal#");
         } else {
             sl = format!("%#CursorLineNr#{sl} %#Normal#");
@@ -1034,7 +985,8 @@ fn format_gutter(ctx: &Ctx, lnum: usize, noshowdir: bool) -> String {
         padding -= nw as i64 + 1;
     }
 
-    if sl.is_empty() && direction && !noshowdir {
+    if sl.is_empty() && direction {
+        cells += 1;
         sl = "%#Search#∆%#Normal#".to_string();
         padding -= 1;
         if padding == -1 {
@@ -1059,7 +1011,8 @@ fn format_gutter(ctx: &Ctx, lnum: usize, noshowdir: bool) -> String {
         while inner.chars().count() < foldcolumn as usize {
             inner.push(' ');
         }
-        padding -= inner.chars().count() as i64;
+        cells += inner.len();
+        padding -= inner.len() as i64;
         fdcstr = format!("%#FoldColumn#{inner}%#Normal#");
     } else if sl.is_empty() {
         sl = "%#Normal#".to_string();
@@ -1070,7 +1023,7 @@ fn format_gutter(ctx: &Ctx, lnum: usize, noshowdir: bool) -> String {
     } else {
         String::new()
     };
-    format!("{fdcstr}{pad}{sl}")
+    (format!("{fdcstr}{pad}{sl}"), cells + pad.len())
 }
 
 /// Port of matchup#matchparen#status_str (matchparen.vim:1067).
@@ -1083,121 +1036,104 @@ pub fn status_str(
 ) -> (String, usize) {
     let adjust = status_adjust(ctx, ml, offscreen);
     let lnum = (offscreen.lnum as isize + adjust).max(1) as usize;
-    let line = ctx.lines.get1(lnum).unwrap_or("").to_string();
-
-    let mut out: Vec<u8> = Vec::new();
-    let mut trimming = false;
-    if compact {
-        trimming = true;
+    let line = ctx.lines.get1(lnum).unwrap_or("");
+    let (mut out, gutter) = if compact {
+        (String::new(), 0)
     } else {
-        out.extend_from_slice(format_gutter(ctx, lnum, false).as_bytes());
-    }
-
-    let ww: i64 = ctx.win.get_width().unwrap_or(80) as i64;
-    let wincol: i64 = nvimrs::call_fn0_as("wincol").unwrap_or(1);
-    let virtcol: i64 =
-        nvimrs::call_fn_as("virtcol", &Array::from_iter([Object::from(".")])).unwrap_or(1);
-    let room0: i64 = 300.min(ww) - (wincol - virtcol);
-    let mut room = room0;
-    if adjust != 0 {
-        let w = api::strwidth(&offscreen.match_).unwrap_or(offscreen.match_.len()) as i64;
-        room -= 3 + w;
-    }
-
-    // Per-column syntax names via native synID/synIDattr (direct FFI, not RPC).
-    let syn_names: Vec<String> = if line.is_empty() {
-        vec![]
-    } else {
-        (1..=line.len())
-            .map(|col| {
-                let id: i64 = nvimrs::call_fn_as(
-                    "synID",
-                    &Array::from_iter([
-                        Object::from(lnum as i64),
-                        Object::from(col as i64),
-                        Object::from(1i64),
-                    ]),
-                )
-                .unwrap_or(0);
-                let n: String = nvimrs::call_fn_as(
-                    "synIDattr",
-                    &Array::from_iter([Object::from(id), Object::from("name")]),
-                )
-                .unwrap_or_default();
-                if n.is_empty() {
-                    "Normal".to_string()
-                } else {
-                    n
-                }
-            })
-            .collect()
+        format_gutter(ctx, lnum)
     };
-
-    let bytes = line.as_bytes();
-    let mut lasthi = String::new();
-    let mut c = 0usize;
-    while c < bytes.len() {
-        let col1 = c + 1;
-        let b = bytes[c];
-        let curhi: String = if adjust == 0
-            && offscreen.cnum <= col1
-            && col1 <= offscreen.cnum - 1 + offscreen.match_.len()
-        {
-            if wordish(offscreen) {
-                "MatchWord".to_string()
-            } else {
-                "MatchParen".to_string()
-            }
-        } else if b < 32 {
-            "SpecialKey".to_string()
-        } else {
-            syn_names
-                .get(c)
-                .cloned()
-                .unwrap_or_else(|| "Normal".to_string())
-        };
-        if curhi != lasthi {
-            out.extend_from_slice(format!("%#{curhi}#").as_bytes());
-        }
-        let is_ws = b == b' ' || b == b'\t';
-        if trimming && !is_ws {
-            trimming = false;
-        }
-        if !trimming {
-            room -= 1;
-            if room <= 0 {
-                break;
-            }
-            if b == b'\t' {
-                let w1 = api::strwidth(&line[..=c]).unwrap_or(c + 1);
-                let w0 = api::strwidth(&line[..c]).unwrap_or(c);
-                for _ in 0..w1.saturating_sub(w0) {
-                    out.push(b' ');
-                }
-            } else if b < 32 {
-                out.extend_from_slice(strtrans(b).as_bytes());
-            } else if b == b'%' {
-                out.extend_from_slice(b"%%");
-            } else {
-                out.push(b);
-            }
-        }
-        lasthi = curhi;
-        c += 1;
-    }
-    // trim trailing whitespace, add final markers
-    while matches!(out.last(), Some(b' ') | Some(b'\t')) {
-        out.pop();
-    }
-    out.extend_from_slice(b"%<%#Normal#");
+    let width = ctx.win.get_width().unwrap_or(80).min(300) as usize;
+    let mut room = width.saturating_sub(gutter);
     if adjust != 0 {
-        out.extend_from_slice(
-            format!(
-                "%#LineNr# … %#Normal#%#MatchParen#{}%#Normal#",
-                offscreen.match_
-            )
-            .as_bytes(),
+        room = room.saturating_sub(
+            3 + nvimrs::strwidth(&offscreen.match_).unwrap_or(offscreen.match_.len()),
         );
+    }
+
+    // Neovim positions are byte columns, while statusline width is measured
+    // in screen cells. Only visit visible characters and query syntax lazily.
+    let mut used = 0;
+    let mut last_hi = String::new();
+    let mut last_width = None;
+    let mut tabstop = None;
+    let mut trimming = compact;
+    let match_hi = if wordish(offscreen) {
+        "MatchWord"
+    } else {
+        "MatchParen"
+    };
+    for (byte, ch) in line.char_indices() {
+        if trimming && matches!(ch, ' ' | '\t') {
+            continue;
+        }
+        trimming = false;
+        let cells = match ch {
+            '\t' => {
+                let ts = *tabstop.get_or_insert_with(|| {
+                    nvimrs::get_option_as::<i64>("tabstop", ctx.buf.handle(), 0)
+                        .unwrap_or(8)
+                        .max(1) as usize
+                });
+                ts - used % ts
+            }
+            '\0'..='\x1f' | '\x7f' => 2,
+            _ if ch.is_ascii() => 1,
+            _ => match last_width {
+                Some((previous, cells)) if previous == ch => cells,
+                _ => {
+                    let cells = nvimrs::strwidth(&line[byte..byte + ch.len_utf8()]).unwrap_or(1);
+                    last_width = Some((ch, cells));
+                    cells
+                }
+            },
+        };
+        if used + cells > room {
+            break;
+        }
+        used += cells;
+        let col = byte + 1;
+        let name;
+        let hi = if adjust == 0
+            && (offscreen.cnum..offscreen.cnum + offscreen.match_.len()).contains(&col)
+        {
+            match_hi
+        } else if ch.is_ascii_control() {
+            "SpecialKey"
+        } else if ctx.syntax_on && (ctx.synmaxcol == 0 || col as i64 <= ctx.synmaxcol) {
+            name = crate::skip::syn_name(lnum, col, true);
+            if name.is_empty() {
+                "Normal"
+            } else {
+                name.as_str()
+            }
+        } else {
+            "Normal"
+        };
+        if hi != last_hi {
+            out.push_str("%#");
+            out.push_str(hi);
+            out.push('#');
+            last_hi.clear();
+            last_hi.push_str(hi);
+        }
+        match ch {
+            '\t' => out.extend(std::iter::repeat_n(' ', cells)),
+            '\0'..='\x1f' | '\x7f' => {
+                out.push('^');
+                out.push((ch as u8 ^ 0x40) as char);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+
+    out.truncate(out.trim_end_matches(' ').len());
+    out.push_str("%<%#Normal#");
+    if adjust != 0 {
+        out.push_str(&format!(
+            "%#LineNr# … %#Normal#%#MatchParen#{}%#Normal#",
+            offscreen.match_.replace('%', "%%")
+        ));
     }
     if ml.close().match_.is_empty() {
         let hi = if wordish(ml.open()) {
@@ -1205,28 +1141,12 @@ pub fn status_str(
         } else {
             "MatchParen"
         };
-        out.extend_from_slice(
-            format!(
-                " {} %#{}#{}%#Normal#",
-                ctx.gopts.matchparen_end_sign,
-                hi,
-                ml.open().match_
-            )
-            .as_bytes(),
-        );
+        out.push_str(&format!(
+            " {} %#{}#{}%#Normal#",
+            ctx.gopts.matchparen_end_sign.replace('%', "%%"),
+            hi,
+            ml.open().match_.replace('%', "%%")
+        ));
     }
-    (String::from_utf8_lossy(&out).into_owned(), lnum)
-}
-
-fn strtrans(b: u8) -> String {
-    match b {
-        0 => "^@".to_string(),
-        1..=26 => format!("^{}", (b + b'@' - 1) as char),
-        27 => "^[".to_string(),
-        28 => "^\\".to_string(),
-        29 => "^]".to_string(),
-        30 => "^^".to_string(),
-        31 => "^_".to_string(),
-        _ => (b as char).to_string(),
-    }
+    (out, lnum)
 }

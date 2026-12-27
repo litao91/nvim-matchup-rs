@@ -8,34 +8,33 @@
 //! `#eq?` / `#not-has-parent?` / `#lua-match?` predicates.
 //!
 //! Trees are cached per buffer by changedtick and re-parsed incrementally:
-//! the previous text is diffed at line granularity to build a
+//! the previous and new snapshots are compared at UTF-8 boundaries to build a
 //! `tree_sitter::InputEdit`.
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+use std::ops::{ControlFlow, Range};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use libloading::Library;
-use nvim_oxi::api::{self, Buffer};
-use nvim_oxi::conversion::FromObject;
+use mlua::ObjectLike;
+use nvim_oxi::api::Buffer;
 use tree_sitter::{
     InputEdit, Language, Node, ParseOptions, ParseState, Parser, Point, Query, QueryCursor,
     StreamingIterator, Tree,
 };
 use tree_sitter_language::LanguageFn;
 
-use crate::engine::{Direction, GetDelimOpts};
+use crate::engine::{Ctx, Direction, GetDelimOpts};
+use crate::lines::{Changes, Lines, Source};
 use crate::state::{GOpts, State};
 use crate::types::Delim;
 use crate::words::Side;
 
 /// Sentinel `Delim::set` value marking treesitter-engine delims.
 pub const TS_SET: usize = usize::MAX - 1;
-
-/// Cap for the delim info cache (internal.lua: `lru.new(150)`).
-const DELIM_CACHE_CAP: usize = 150;
 
 /// Wall-clock bound on a single parse before it is abandoned.
 const PARSE_TIMEOUT: Duration = Duration::from_micros(250_000);
@@ -53,58 +52,112 @@ pub enum MatchType {
     Skip,
 }
 
-/// Port of `matchup.treesitter.Match`. Range components are i64 because
-/// the end_col == 0 normalization produces -1 columns (internal.lua:96).
-#[derive(Clone, Debug)]
-pub struct TsMatch {
-    pub identifier: String,
-    pub mtype: MatchType,
-    /// (start_row, start_col, end_row, end_col), 0-based, normalized.
-    pub range: (i64, i64, i64, i64),
-    pub length: i64,
+/// Zero-based start and exclusive end positions, measured in bytes.
+type Span = (i64, i64, i64, i64);
+
+/// Identifiers such as the "if" in @open.if, @mid.if.1 and @scope.if
+/// are query-local. Intern them once instead of allocating strings for
+/// every match and every enclosing scope in every window.
+#[derive(Clone, Copy)]
+struct Capture {
+    identifier: usize,
+    mtype: MatchType,
+    quote: bool,
+}
+
+struct CompiledQuery {
+    query: Query,
+    captures: Vec<Option<Capture>>,
+    identifiers: usize,
+}
+
+impl CompiledQuery {
+    fn new(query: Query) -> Self {
+        let mut ids = HashMap::new();
+        let captures = query
+            .capture_names()
+            .iter()
+            .map(|name| {
+                let (kind, suffix) = name.split_once('.')?;
+                let mtype = match kind {
+                    "scope" => MatchType::Scope,
+                    "open" => MatchType::Open,
+                    "mid" => MatchType::Mid,
+                    "close" => MatchType::Close,
+                    _ => return None,
+                };
+                let key = suffix.split('.').next()?;
+                let next = ids.len();
+                Some(Capture {
+                    identifier: *ids.entry(key).or_insert(next),
+                    mtype,
+                    quote: matches!(mtype, MatchType::Open | MatchType::Close)
+                        && key.contains("quote"),
+                })
+            })
+            .collect();
+        let identifiers = ids.len();
+        Self {
+            query,
+            captures,
+            identifiers,
+        }
+    }
+}
+
+struct TsMatch {
+    identifier: usize,
+    mtype: MatchType,
+    range: Span,
+    length: i64,
     /// Byte range of the last captured node, for scope parent-walks.
-    pub last_node: (usize, usize),
-    pub text: String,
+    last_node: (usize, usize),
+    scope: OnceCell<Option<Span>>,
 }
 
-/// Cached per-delim info (internal.lua `cache:set(result._id, ...)`,
-/// consumed by get_matching).
-#[derive(Clone)]
+/// Keep the origin with the seed. A long outward search cannot evict it.
+#[derive(Debug)]
 pub struct CachedDelim {
-    pub bufnr: i32,
-    pub tick: u32,
-    /// Range id of the seed match (identity for "not the seed" checks).
-    pub info_id: String,
-    pub row: i64,
-    pub col: i64,
-    pub key: String,
-    /// Range id of the containing scope node (raw node range).
-    pub scope_id: String,
-    /// Raw scope node range rows: (start_row, end_row).
-    pub search_rows: (i64, i64),
-    /// Raw scope end (row, col) for the empty-match sentinel.
-    pub scope_end: (i64, i64),
+    bufnr: i32,
+    tick: u32,
+    range: Span,
+    key: usize,
+    scope: Span,
 }
 
-struct BufTree {
-    tick: u32,
+pub(crate) struct BufTree {
     lang: String,
+    /// Included rows in buffer coordinates. An embedded tree may cover
+    /// only one paragraph of an otherwise large Markdown document.
+    rows: Range<usize>,
     tree: Tree,
-    text: String,
-    /// Byte offset of each line start, plus a final sentinel == text.len().
-    line_starts: Vec<usize>,
+    source: Rc<Source>,
+    windows: RefCell<Vec<Rc<MatchWindow>>>,
+    markdown: OnceCell<Vec<Embedded>>,
+}
+
+/// A first-level Markdown region, parsed only when its rows are queried.
+/// Included ranges keep every child node in the buffer's coordinate system.
+struct Embedded {
+    range: tree_sitter::Range,
+    lang: String,
+    tree: OnceCell<Option<BufTree>>,
+}
+
+#[derive(Clone)]
+struct CachedTree {
+    tick: u32,
+    tree: Rc<BufTree>,
 }
 
 #[derive(Default)]
 pub struct TsState {
-    libs: HashMap<String, (Library, Language)>,
     lang_failed: HashSet<String>,
-    queries: HashMap<String, Rc<Query>>,
+    queries: HashMap<String, Rc<CompiledQuery>>,
     query_failed: HashSet<String>,
-    trees: HashMap<i32, BufTree>,
-    delim_cache: HashMap<u64, CachedDelim>,
-    cache_order: Vec<u64>,
-    next_id: u64,
+    trees: HashMap<i32, CachedTree>,
+    /// Keep one on_lines listener across filetype switches and :MatchupReload.
+    changes: HashMap<i32, Rc<Changes>>,
     /// (bufnr) -> (filetype, verdict); invalidated when the filetype changes
     verdicts: HashMap<i32, (String, Option<String>)>,
     /// Buffers whose last parse failed (in practice, exceeded the timeout
@@ -113,32 +166,33 @@ pub struct TsState {
     /// `get_surrounding` alone calls `ensure_tree` once per step of its outward
     /// walk, all within a single operation. Sticky until `invalidate`
     /// (`MatchupReload` / `BufDelete`), mirroring `lang_failed` / `query_failed`.
-    parse_failed: HashSet<i32>,
-}
-
-impl TsState {
-    fn put_cached(&mut self, id: u64, info: CachedDelim) {
-        if self.delim_cache.len() >= DELIM_CACHE_CAP {
-            if let Some(old) = self.cache_order.first().copied() {
-                self.cache_order.remove(0);
-                self.delim_cache.remove(&old);
-            }
-        }
-        self.delim_cache.insert(id, info);
-        self.cache_order.push(id);
-    }
+    parse_failed: HashMap<i32, String>,
+    // Fields drop in declaration order. Keep the libraries mapped until all
+    // queries, trees, and finally the Language handles have been dropped.
+    libs: HashMap<String, (Language, Library)>,
 }
 
 // ---------------------------------------------------------------------------
 // Language / parser loading
 // ---------------------------------------------------------------------------
 
-fn rtp_dirs() -> Vec<PathBuf> {
-    let rtp: String = crate::nvimrs::get_option_as("runtimepath", 0, 0).unwrap_or_default();
-    rtp.split(',')
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .collect()
+// Let Neovim handle escaped commas and package directories. The host owns
+// all returned strings until mlua has copied them into Rust.
+fn runtime_files(state: &State, pattern: &str, all: bool) -> Vec<String> {
+    let Some(rt) = state.runtime.get() else {
+        return Vec::new();
+    };
+    rt.api
+        .call_function("nvim_get_runtime_file", (pattern, all))
+        .unwrap_or_default()
+}
+
+fn valid_language(lang: &str) -> bool {
+    !lang.is_empty()
+        && lang.len() <= 64
+        && lang
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// `lang` may contain dashes (markdown-inline); parser symbols use
@@ -147,12 +201,18 @@ fn sym_lang(lang: &str) -> String {
     lang.replace('-', "_")
 }
 
-fn find_parser(lang: &str) -> Option<PathBuf> {
-    let name = format!("{}.so", sym_lang(lang));
-    for dir in rtp_dirs() {
-        let p = dir.join("parser").join(&name);
-        if p.is_file() {
-            return Some(p);
+fn find_parser(state: &State, lang: &str) -> Option<PathBuf> {
+    if !valid_language(lang) {
+        return None;
+    }
+    let name = sym_lang(lang);
+    for extension in ["so", std::env::consts::DLL_EXTENSION] {
+        let pattern = format!("parser/{name}.{extension}");
+        if let Some(path) = runtime_files(state, &pattern, false).first() {
+            return Some(PathBuf::from(path));
+        }
+        if extension == std::env::consts::DLL_EXTENSION {
+            break;
         }
     }
     None
@@ -163,7 +223,7 @@ fn find_parser(lang: &str) -> Option<PathBuf> {
 pub fn language(state: &State, lang: &str) -> Option<Language> {
     {
         let ts = state.ts.borrow();
-        if let Some((_, l)) = ts.libs.get(lang) {
+        if let Some((l, _)) = ts.libs.get(lang) {
             return Some(l.clone());
         }
         if ts.lang_failed.contains(lang) {
@@ -171,7 +231,7 @@ pub fn language(state: &State, lang: &str) -> Option<Language> {
         }
     }
     let loaded = (|| -> Option<Language> {
-        let path = find_parser(lang)?;
+        let path = find_parser(state, lang)?;
         // SAFETY: `path` is a real treesitter parser `.so` found on the
         // runtimepath. `Library::new` dlopens it and `lib.get` resolves the
         // `tree_sitter_<lang>` symbol, which by the treesitter ABI is an
@@ -191,7 +251,7 @@ pub fn language(state: &State, lang: &str) -> Option<Language> {
             let language = Language::new(LanguageFn::from_raw(*func));
             // keep the library alive alongside the language
             let mut ts = state.ts.borrow_mut();
-            ts.libs.insert(lang.to_string(), (lib, language.clone()));
+            ts.libs.insert(lang.to_string(), (language.clone(), lib));
             Some(language)
         }
     })();
@@ -205,11 +265,8 @@ pub fn language(state: &State, lang: &str) -> Option<Language> {
 // Query loading (`; inherits:` aware)
 // ---------------------------------------------------------------------------
 
-fn runtime_query_files(lang: &str) -> Vec<PathBuf> {
-    if !lang
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
+fn runtime_query_files(state: &State, lang: &str) -> Vec<PathBuf> {
+    if !valid_language(lang) {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -217,11 +274,12 @@ fn runtime_query_files(lang: &str) -> Vec<PathBuf> {
         format!("queries/{lang}/matchup.scm"),
         format!("after/queries/{lang}/matchup.scm"),
     ] {
-        if let Some(arr) = crate::nvimrs::get_runtime_file(&pat, true) {
-            for o in arr {
-                if let Ok(s) = String::from_object(o) {
-                    out.push(PathBuf::from(s));
-                }
+        for path in runtime_files(state, &pat, true) {
+            // The runtimepath often contains both the plugin root
+            // and its after/ directory. Compile each file once.
+            let path = PathBuf::from(path);
+            if !out.contains(&path) {
+                out.push(path);
             }
         }
     }
@@ -258,7 +316,7 @@ fn query_source(state: &State, lang: &str, seen: &mut HashSet<String>, out: &mut
         return;
     }
     // parents first (nvim prepends inherited queries)
-    let files = runtime_query_files(lang);
+    let files = runtime_query_files(state, lang);
     let texts: Vec<String> = files
         .iter()
         .filter_map(|p| std::fs::read_to_string(p).ok())
@@ -275,7 +333,7 @@ fn query_source(state: &State, lang: &str, seen: &mut HashSet<String>, out: &mut
 }
 
 /// Compile (and cache) the matchup query for `lang`, resolving `; inherits:`.
-pub fn query(state: &State, lang: &str) -> Option<Rc<Query>> {
+fn query(state: &State, lang: &str) -> Option<Rc<CompiledQuery>> {
     {
         let ts = state.ts.borrow();
         if let Some(q) = ts.queries.get(lang) {
@@ -285,7 +343,11 @@ pub fn query(state: &State, lang: &str) -> Option<Rc<Query>> {
             return None;
         }
     }
-    let language = language(state, lang)?;
+    // A fence label can come from buffer text. Require a valid parser
+    // name and an installed matchup query before looking up any library.
+    if !valid_language(lang) {
+        return None;
+    }
     let mut src = String::new();
     let mut seen = HashSet::new();
     query_source(state, lang, &mut seen, &mut src);
@@ -293,9 +355,10 @@ pub fn query(state: &State, lang: &str) -> Option<Rc<Query>> {
         state.ts.borrow_mut().query_failed.insert(lang.to_string());
         return None;
     }
+    let language = language(state, lang)?;
     match Query::new(&language, &src) {
         Ok(q) => {
-            let q = Rc::new(q);
+            let q = Rc::new(CompiledQuery::new(q));
             state
                 .ts
                 .borrow_mut()
@@ -315,33 +378,14 @@ pub fn query(state: &State, lang: &str) -> Option<Rc<Query>> {
 // Tree cache with incremental parsing
 // ---------------------------------------------------------------------------
 
-fn fetch_text(buf: &Buffer) -> Option<(String, Vec<usize>, u32)> {
-    let tick: u32 = buf.get_changedtick().unwrap_or(0);
-    let n = buf.line_count().ok()? as usize;
-    let lines: Vec<String> = buf
-        .get_lines(0..n, false)
-        .ok()?
-        .map(|s| s.to_string_lossy().into_owned())
-        .collect();
-    let mut text = String::with_capacity(lines.iter().map(|l| l.len() + 1).sum());
-    let mut line_starts = Vec::with_capacity(lines.len() + 1);
-    for l in &lines {
-        line_starts.push(text.len());
-        text.push_str(l);
-        text.push('\n');
+/// A single edit covering the changed bytes. Use the source offsets from
+/// the snapshot instead of counting newlines three times on each keystroke.
+fn diff_edit(old: &Source, new: &Source) -> Option<InputEdit> {
+    if std::ptr::eq(old, new) {
+        return None;
     }
-    // drop the trailing newline's phantom empty last line: nvim buffers of
-    // n lines joined with \n have a trailing \n; tree-sitter sees it as an
-    // extra empty line, harmless for queries but keep line_starts aligned
-    line_starts.push(text.len());
-    Some((text, line_starts, tick))
-}
-
-/// Line-granularity diff of old vs new text producing a single InputEdit
-/// covering the changed region (sufficient for incremental re-parse).
-fn diff_edit(old: &str, new: &str) -> Option<InputEdit> {
-    let ob: &[u8] = old.as_bytes();
-    let nb: &[u8] = new.as_bytes();
+    let ob = old.text.as_bytes();
+    let nb = new.text.as_bytes();
     let mut start = 0usize;
     while start < ob.len() && start < nb.len() && ob[start] == nb[start] {
         start += 1;
@@ -355,126 +399,143 @@ fn diff_edit(old: &str, new: &str) -> Option<InputEdit> {
         eold -= 1;
         enew -= 1;
     }
-    // Both walks compare raw bytes, so they can stop *inside* a multi-byte
-    // char: swapping '┐' for '│' leaves the common prefix ending at its third
-    // byte, and swapping '─' (E2 94 80) for '一' (E4 B8 80) leaves both suffix
-    // cursors mid-char. Snap outward to char boundaries - a mid-char offset
-    // panics on the slices below and would hand tree-sitter an inconsistent
-    // InputEdit. `start` may be floored against `old` because the common
-    // prefix is byte-identical in `new`, so it is a boundary in both.
-    let start = old.floor_char_boundary(start);
-    let eold = old.ceil_char_boundary(eold);
-    let enew = new.ceil_char_boundary(enew);
-    // expand to line boundaries so points stay consistent
-    let ls = old[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let start_position = point_of_lines(old, ls);
-    let old_end_position = point_of_lines(old, eold);
-    let new_end_position = point_of_lines(new, enew);
+    // A common prefix or suffix can end partway through a code point.
+    // Extend the edit outwards so both sides remain valid UTF-8.
+    let start = old.text.floor_char_boundary(start);
+    let eold = old.text.ceil_char_boundary(eold);
+    let enew = new.text.ceil_char_boundary(enew);
     Some(InputEdit {
-        start_byte: ls,
-        old_end_byte: eold.max(ls),
-        new_end_byte: enew.max(ls),
-        start_position,
-        old_end_position,
-        new_end_position,
+        start_byte: start,
+        old_end_byte: eold,
+        new_end_byte: enew,
+        start_position: point_at(old, start),
+        old_end_position: point_at(old, eold),
+        new_end_position: point_at(new, enew),
     })
 }
 
-fn point_of_lines(text: &str, byte: usize) -> Point {
-    let b = byte.min(text.len());
-    let row = text[..b].matches('\n').count();
-    let col = b - text[..b].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    Point::new(row, col)
+fn point_at(source: &Source, byte: usize) -> Point {
+    let row = source.line_starts.partition_point(|&start| start <= byte) - 1;
+    Point::new(row, byte - source.line_starts[row])
 }
 
-/// Fetch the (possibly incrementally re-parsed) tree for the buffer.
-/// Returns cloned handles so callers never hold the state borrow.
-fn ensure_tree(state: &State, bufnr: i32, buf: &Buffer) -> Option<(Tree, String, Vec<usize>, u32)> {
-    let tick: u32 = buf.get_changedtick().unwrap_or(0);
-    {
-        let ts = state.ts.borrow();
-        if let Some(bt) = ts.trees.get(&bufnr) {
-            if bt.tick == tick {
-                return Some((
-                    bt.tree.clone(),
-                    bt.text.clone(),
-                    bt.line_starts.clone(),
-                    tick,
-                ));
-            }
-        }
-        if ts.parse_failed.contains(&bufnr) {
-            return None;
-        }
-    }
-    let (text, line_starts, tick) = fetch_text(buf)?;
-    // language for this buffer
-    let ft: String = crate::nvimrs::get_option_as("filetype", bufnr, 0).unwrap_or_default();
-    let language = language(state, &ft)?;
+fn parse_tree(
+    lang: &Language,
+    source: &Source,
+    previous: Option<&Tree>,
+    included: &[tree_sitter::Range],
+) -> Option<Tree> {
+    let started = Instant::now();
     let mut parser = Parser::new();
-    parser.set_language(&language).ok()?;
-
-    let old = state
-        .ts
-        .borrow()
-        .trees
-        .get(&bufnr)
-        .map(|bt| (bt.tree.clone(), bt.text.clone(), bt.lang.clone()));
-    let old_tree = match old {
-        Some((mut old_tree, ref old_text, ref old_lang)) if *old_lang == ft => {
-            if let Some(edit) = diff_edit(old_text, &text) {
-                old_tree.edit(&edit);
-            }
-            Some(old_tree)
-        }
-        _ => None,
-    };
-
-    // bound worst-case parse time; a timed-out parse yields None and the
-    // engine falls back to classic matching
-    let start = Instant::now();
-    let mut on_progress = move |_: &ParseState| {
-        if start.elapsed() >= PARSE_TIMEOUT {
+    parser.set_language(lang).ok()?;
+    parser.set_included_ranges(included).ok()?;
+    let mut progress = |_: &ParseState| {
+        if started.elapsed() >= PARSE_TIMEOUT {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
         }
     };
-    let bytes = text.as_bytes();
-    let parsed = parser.parse_with_options(
+    let bytes = source.text.as_bytes();
+    parser.parse_with_options(
         &mut |i, _| bytes.get(i..).unwrap_or_default(),
-        old_tree.as_ref(),
-        Some(ParseOptions::new().progress_callback(&mut on_progress)),
-    );
+        previous,
+        Some(ParseOptions::new().progress_callback(&mut progress)),
+    )
+}
+
+/// Share the parsed tree, source and row offsets on every warm operation.
+/// A filetype switch can change the grammar without changing changedtick.
+pub(crate) fn ensure_tree(state: &State, lines: &Lines, lang: &str) -> Option<Rc<BufTree>> {
+    let bufnr = lines.bufnr();
+    let old = {
+        let ts = state.ts.borrow();
+        if ts.parse_failed.get(&bufnr).is_some_and(|s| s == lang) {
+            return None;
+        }
+        ts.trees
+            .get(&bufnr)
+            .filter(|cached| cached.tree.lang == lang)
+            .cloned()
+    };
+    if let Some(cached) = old.as_ref().filter(|cached| cached.tick == lines.tick) {
+        lines.share_source(&cached.tree.source);
+        return Some(Rc::clone(&cached.tree));
+    }
+
+    let changes = state.ts.borrow().changes.get(&bufnr).cloned();
+    let source = old
+        .as_ref()
+        .and_then(|c| changes.as_ref()?.update(lines, c.tick, &c.tree.source))
+        .or_else(|| lines.source())?;
+    let language = language(state, lang)?;
+    let old_tree = if let Some(cached) = old {
+        let bt = cached.tree;
+        let Some(edit) = diff_edit(&bt.source, &source) else {
+            // Replacing a line with itself or undoing before the next read
+            // can advance changedtick without changing the source. Reuse
+            // the parse and cached query windows, including embedded regions.
+            lines.share_source(&bt.source);
+            state.ts.borrow_mut().trees.insert(
+                bufnr,
+                CachedTree {
+                    tick: lines.tick,
+                    tree: Rc::clone(&bt),
+                },
+            );
+            return Some(bt);
+        };
+        let mut tree = bt.tree.clone();
+        tree.edit(&edit);
+        Some(tree)
+    } else {
+        None
+    };
+    lines.share_source(&source);
+
+    // bound worst-case parse time; a timed-out parse yields None and the
+    // engine falls back to classic matching
+    let parsed = parse_tree(&language, &source, old_tree.as_ref(), &[]);
     let tree = match parsed {
         Some(t) => t,
         None => {
-            state.ts.borrow_mut().parse_failed.insert(bufnr);
+            state
+                .ts
+                .borrow_mut()
+                .parse_failed
+                .insert(bufnr, lang.to_owned());
             return None;
         }
     };
+    // Reading tiny buffers outright is cheaper than attaching a listener.
+    if changes.is_none() && lines.total > crate::lines::BLOCK_LINES {
+        if let Some(changes) = Changes::attach(state, bufnr) {
+            state.ts.borrow_mut().changes.insert(bufnr, changes);
+        }
+    }
     let mut ts = state.ts.borrow_mut();
     ts.parse_failed.remove(&bufnr);
+    let bt = Rc::new(BufTree {
+        lang: lang.to_owned(),
+        rows: 0..lines.total,
+        tree,
+        source,
+        windows: RefCell::default(),
+        markdown: OnceCell::new(),
+    });
     ts.trees.insert(
         bufnr,
-        BufTree {
-            tick,
-            lang: ft.clone(),
-            tree: tree.clone(),
-            text: text.clone(),
-            line_starts: line_starts.clone(),
+        CachedTree {
+            tick: lines.tick,
+            tree: Rc::clone(&bt),
         },
     );
-    Some((tree, text, line_starts, tick))
+    Some(bt)
 }
 
 // ---------------------------------------------------------------------------
 // Match collection (port of get_lang_matches)
 // ---------------------------------------------------------------------------
-
-fn range_id(r: (i64, i64, i64, i64)) -> String {
-    format!("range_{}_{}_{}_{}", r.0, r.1, r.2, r.3)
-}
 
 /// Byte offset of a (row, 0-based byte col) point, clamped to the text.
 fn byte_at(line_starts: &[usize], text_len: usize, row: i64, col: i64) -> usize {
@@ -517,7 +578,7 @@ fn line_text(
     } else {
         e
     };
-    text[from..to].to_string()
+    text.get(from..to).unwrap_or_default().to_string()
 }
 
 /// Minimal Lua-pattern matcher for `#lua-match?` (only the constructs used
@@ -527,11 +588,7 @@ fn lua_match(text: &str, pat: &str) -> bool {
     let anchored = pb.first() == Some(&'^');
     let p = if anchored { &pb[1..] } else { &pb[..] };
     let tb: Vec<char> = text.chars().collect();
-    let starts = if anchored {
-        0..=0.min(tb.len())
-    } else {
-        0..=tb.len()
-    };
+    let starts = if anchored { 0..=0 } else { 0..=tb.len() };
     for start in starts {
         if match_at(&tb, start, p) {
             return true;
@@ -616,12 +673,12 @@ fn eval_general_predicates(
                 if let Some(tree_sitter::QueryPredicateArg::Capture(idx)) = pred.args.first() {
                     let node = captures.iter().find(|c| c.index == *idx).map(|c| c.node);
                     let pat = match pred.args.get(1) {
-                        Some(tree_sitter::QueryPredicateArg::String(s)) => s.to_string(),
+                        Some(tree_sitter::QueryPredicateArg::String(s)) => s.as_ref(),
                         _ => continue,
                     };
                     if let Some(n) = node {
                         let t = n.utf8_text(text).unwrap_or("");
-                        if !lua_match(t, &pat) {
+                        if !lua_match(t, pat) {
                             return false;
                         }
                     }
@@ -635,209 +692,294 @@ fn eval_general_predicates(
     true
 }
 
-/// Port of get_lang_matches: run the query over the window and collect
-/// normalized matches.
-fn collect_matches(
-    tree: &Tree,
-    text: &str,
-    line_starts: &[usize],
-    q: &Query,
-    srow: usize,
-    erow: usize,
-) -> Vec<TsMatch> {
-    let mut out = Vec::new();
-    let root = tree.root_node();
-    let mut cursor = QueryCursor::new();
-    cursor.set_point_range(Point::new(srow, 0)..Point::new(erow, 0));
-    let bytes = text.as_bytes();
-    let mut matches = cursor.matches(q, root, bytes);
-    let (mut b1, mut b2) = (Vec::new(), Vec::new());
-    let mut provider: &[u8] = bytes;
-    while let Some(m) = matches.next() {
-        if !m.satisfies_text_predicates(q, &mut b1, &mut b2, &mut provider) {
-            continue;
-        }
-        if !eval_general_predicates(q, m.pattern_index, m.captures(), bytes) {
-            continue;
-        }
-        // group captures by capture index, preserving order
-        let mut order: Vec<u32> = Vec::new();
-        let mut groups: HashMap<u32, Vec<Node>> = HashMap::new();
-        for c in m.captures() {
-            let e = groups.entry(c.index).or_default();
-            if e.is_empty() {
-                order.push(c.index);
+/// Query results belong to a single immutable tree. Resolve parents only for
+/// the few candidates that survive direction and position filtering.
+struct MatchWindow {
+    rows: Range<usize>,
+    quotes: bool,
+    delims: Vec<TsMatch>,
+    scopes: Vec<HashSet<Span>>,
+}
+
+impl MatchWindow {
+    fn containing_scope(&self, tree: &Tree, m: &TsMatch) -> Option<Span> {
+        *m.scope.get_or_init(|| {
+            let set = &self.scopes[m.identifier];
+            if set.is_empty() {
+                return None;
             }
-            e.push(c.node);
-        }
-        // nvim `#offset!` directives adjust capture ranges (rows/cols)
-        let mut offsets: HashMap<u32, (i64, i64, i64, i64)> = HashMap::new();
-        for pred in q.general_predicates(m.pattern_index) {
-            if pred.operator.as_ref() != "offset!" || pred.args.len() < 5 {
+            let (start, end) = m.last_node;
+            let mut node = tree.root_node().descendant_for_byte_range(start, end)?;
+            loop {
+                let sp = node.start_position();
+                let ep = node.end_position();
+                let range = (
+                    sp.row as i64,
+                    sp.column as i64,
+                    ep.row as i64,
+                    ep.column as i64,
+                );
+                if set.contains(&range) {
+                    return Some(range);
+                }
+                node = node.parent()?;
+            }
+        })
+    }
+}
+
+fn markdown_regions(tree: &Tree, source: &Source) -> Vec<Embedded> {
+    let mut regions = Vec::new();
+    let mut pending = vec![tree.root_node()];
+    let mut cursor = tree.walk();
+    while let Some(node) = pending.pop() {
+        let lang = match node.kind() {
+            "inline" | "pipe_table_cell" => "markdown_inline",
+            "code_fence_content" => {
+                let Some(label) = node
+                    .parent()
+                    .and_then(|n| n.child_by_field_name("info_string"))
+                    .and_then(|n| n.named_child(0))
+                    .and_then(|n| n.utf8_text(source.text.as_bytes()).ok())
+                else {
+                    continue;
+                };
+                match label {
+                    "js" => "javascript",
+                    "ts" => "typescript",
+                    "py" => "python",
+                    "rs" => "rust",
+                    "sh" => "bash",
+                    _ => label,
+                }
+            }
+            _ => {
+                pending.extend(node.named_children(&mut cursor));
                 continue;
             }
-            let idx = match pred.args[0] {
-                tree_sitter::QueryPredicateArg::Capture(i) => i,
-                _ => continue,
-            };
-            let nums: Vec<i64> = pred.args[1..5]
-                .iter()
-                .map(|a| match a {
-                    tree_sitter::QueryPredicateArg::String(sv) => sv.parse::<i64>().unwrap_or(0),
-                    _ => 0,
-                })
-                .collect();
-            let e = offsets.entry(idx).or_insert((0, 0, 0, 0));
-            e.0 += nums[0];
-            e.1 += nums[1];
-            e.2 += nums[2];
-            e.3 += nums[3];
-        }
-        for idx in order {
-            let nodes = match groups.get(&idx) {
-                Some(n) => n,
-                None => continue,
-            };
-            let first = nodes[0];
-            let last = *nodes.last().unwrap();
-            let sp = first.start_position();
-            let ep = last.end_position();
-            // internal.lua takes the start from first:range() (raw) and
-            // only the end from ts.get_range(last, metadata), so #offset!
-            // effectively applies to the end point alone
-            let (_dr1, _dc1, dr2, dc2) = offsets.get(&idx).copied().unwrap_or((0, 0, 0, 0));
-            let (mut sr, mut sc) = (sp.row as i64, sp.column as i64);
-            let (mut er, mut ec) = (ep.row as i64 + dr2, ep.column as i64 + dc2);
-            let length =
-                byte_at(line_starts, text.len(), er, ec) as i64 - first.start_byte() as i64;
-            if ec == 0 {
-                if sr == er {
-                    sc = -1;
-                    sr -= 1;
-                }
-                ec = -1;
-                er -= 1;
-            }
-            let name = q.capture_names()[idx as usize];
-            let (mtype, identifier) = match name.split_once('.') {
-                Some((t, rest)) => {
-                    let ident = rest.split('.').next().unwrap_or(rest);
-                    let mt = match t {
-                        "scope" => MatchType::Scope,
-                        "open" => MatchType::Open,
-                        "mid" => MatchType::Mid,
-                        "close" => MatchType::Close,
-                        "skip" => MatchType::Skip,
-                        _ => continue,
-                    };
-                    (mt, ident.to_string())
-                }
-                None => continue,
-            };
-            let same_row = sr == er && sr >= 0;
-            let text_str = if sr >= 0 {
-                line_text(text, line_starts, sr as usize, sc, same_row, ec)
-            } else {
-                String::new()
-            };
-            out.push(TsMatch {
-                identifier,
-                mtype,
-                range: (sr, sc, er, ec),
-                length,
-                last_node: (last.start_byte(), last.end_byte()),
-                text: text_str,
+        };
+        if !node.byte_range().is_empty() && !lang.is_empty() && lang.len() <= 64 {
+            regions.push(Embedded {
+                range: node.range(),
+                lang: lang.to_owned(),
+                tree: OnceCell::new(),
             });
         }
     }
-    out
+    regions.reverse();
+    regions
 }
 
-// ---------------------------------------------------------------------------
-// Active matches / scopes (ports of get_active_matches, get_scopes)
-// ---------------------------------------------------------------------------
+impl BufTree {
+    fn text(&self, m: &TsMatch) -> String {
+        let (sr, sc, er, ec) = m.range;
+        if sr < 0 {
+            return String::new();
+        }
+        line_text(
+            &self.source.text,
+            &self.source.line_starts,
+            sr as usize,
+            sc,
+            sr == er,
+            ec,
+        )
+    }
 
-struct Active {
-    open: Vec<usize>,
-    mid: Vec<usize>,
-    close: Vec<usize>,
-    symbols: HashMap<String, String>,
+    /// Query the grammar under the cursor. Parsing a single region keeps
+    /// inline delimiters and identically named scopes in other fences apart.
+    /// A fence delimiter itself belongs to the parent (end is exclusive).
+    fn at(&self, ctx: &Ctx, pos: Point) -> &Self {
+        if self.lang != "markdown" {
+            return self;
+        }
+        let regions = self
+            .markdown
+            .get_or_init(|| markdown_regions(&self.tree, &self.source));
+        let index = regions.partition_point(|r| r.range.end_point <= pos);
+        let Some(region) = regions.get(index) else {
+            return self;
+        };
+        if pos < region.range.start_point || ctx.gopts.ts_disabled.contains(&region.lang) {
+            return self;
+        }
+        region
+            .tree
+            .get_or_init(|| {
+                query(ctx.state, &region.lang)?;
+                let grammar = language(ctx.state, &region.lang)?;
+                let tree = parse_tree(&grammar, &self.source, None, &[region.range])?;
+                let end = region.range.end_point;
+                Some(BufTree {
+                    lang: region.lang.clone(),
+                    rows: region.range.start_point.row..end.row + usize::from(end.column != 0),
+                    tree,
+                    source: Rc::clone(&self.source),
+                    windows: RefCell::default(),
+                    markdown: OnceCell::new(),
+                })
+            })
+            .as_ref()
+            .unwrap_or(self)
+    }
+
+    /// Current lookups only need nodes intersecting the cursor row. A sibling
+    /// search only needs the containing scope. Round these requests out to a
+    /// small block to amortize cursor movement, within the configured limit.
+    /// Directional lookups visit consecutive blocks in distance order.
+    fn window(
+        &self,
+        ctx: &Ctx,
+        row: usize,
+        required: Option<Range<usize>>,
+    ) -> Option<Rc<MatchWindow>> {
+        let rows = query_rows(row, ctx.gopts.ts_stopline, ctx.lines.total, required)?;
+        let quotes = ctx.gopts.ts_enable_quotes;
+        {
+            let mut windows = self.windows.borrow_mut();
+            if let Some(i) = windows
+                .iter()
+                .position(|w| w.rows == rows && w.quotes == quotes)
+            {
+                windows[..=i].rotate_right(1);
+                return Some(Rc::clone(&windows[0]));
+            }
+        }
+        let q = query(ctx.state, &self.lang)?;
+        let window = Rc::new(collect_matches(self, &q, rows, quotes, ctx)?);
+        // Two active positions can each need a cursor block and a wider
+        // scope. Keep them in recency order without growing on every move.
+        const MAX_WINDOWS: usize = 4;
+        let mut windows = self.windows.borrow_mut();
+        windows.truncate(MAX_WINDOWS - 1);
+        windows.insert(0, Rc::clone(&window));
+        Some(window)
+    }
 }
 
-fn get_active(matches: &[TsMatch], enable_quotes: bool) -> Active {
-    let mut info = Active {
-        open: Vec::new(),
-        mid: Vec::new(),
-        close: Vec::new(),
-        symbols: HashMap::new(),
+fn query_rows(
+    row: usize,
+    stopline: usize,
+    total: usize,
+    required: Option<Range<usize>>,
+) -> Option<Range<usize>> {
+    if row >= total {
+        return None;
+    }
+    const BLOCK: usize = 64;
+    let limit =
+        row.saturating_sub(stopline)..row.saturating_add(stopline).saturating_add(1).min(total);
+    let Some(required) = required else {
+        return Some(limit);
     };
-    for (i, m) in matches.iter().enumerate() {
-        let id = range_id(m.range);
-        match m.mtype {
-            MatchType::Open | MatchType::Close => {
-                let reject = !enable_quotes && m.identifier.contains("quote");
-                if !reject && !info.symbols.contains_key(&id) {
-                    info.symbols.insert(id, m.identifier.clone());
-                    if m.mtype == MatchType::Open {
-                        info.open.push(i);
-                    } else {
-                        info.close.push(i);
+    let start = (required.start / BLOCK * BLOCK).max(limit.start);
+    let end = (required.end.div_ceil(BLOCK) * BLOCK).min(limit.end);
+    (start < end).then_some(start..end)
+}
+
+fn collect_matches(
+    bt: &BufTree,
+    compiled: &CompiledQuery,
+    rows: Range<usize>,
+    quotes: bool,
+    ctx: &Ctx,
+) -> Option<MatchWindow> {
+    let q = &compiled.query;
+    let mut cursor = QueryCursor::new();
+    cursor.set_point_range(Point::new(rows.start, 0)..Point::new(rows.end, 0));
+    let bytes = bt.source.text.as_bytes();
+    let mut check = |_: &tree_sitter::QueryCursorState| {
+        if ctx.cancelled() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let mut matches = cursor.matches_with_options(
+        q,
+        bt.tree.root_node(),
+        bytes,
+        tree_sitter::QueryCursorOptions::new().progress_callback(&mut check),
+    );
+    let mut out = MatchWindow {
+        rows,
+        quotes,
+        delims: Vec::new(),
+        scopes: vec![HashSet::new(); compiled.identifiers],
+    };
+    let mut seen = HashSet::new();
+    // A repeated capture uses the start of its first node and end of its
+    // last. Reuse these slots and preserve first occurrence order.
+    let mut groups: Vec<Option<(Node, Node)>> = vec![None; q.capture_names().len()];
+    let mut order = Vec::new();
+    while let Some(m) = matches.next() {
+        // QueryMatches already applies Tree-sitter's built-in text predicates.
+        if !eval_general_predicates(q, m.pattern_index, m.captures(), bytes) {
+            continue;
+        }
+        for c in m.captures() {
+            let Some(capture) = compiled.captures[c.index as usize] else {
+                continue;
+            };
+            if !quotes && capture.quote {
+                continue;
+            }
+            let slot = &mut groups[c.index as usize];
+            if let Some((_, last)) = slot {
+                *last = c.node;
+            } else {
+                order.push((c.index, capture));
+                *slot = Some((c.node, c.node));
+            }
+        }
+        for (idx, capture) in order.drain(..) {
+            let (first, last) = groups[idx as usize].take()?;
+            let Capture {
+                identifier, mtype, ..
+            } = capture;
+            let sp = first.start_position();
+            let ep = last.end_position();
+            let (sr, sc) = (sp.row as i64, sp.column as i64);
+            let (mut er, mut ec) = (ep.row as i64, ep.column as i64);
+            // internal.lua takes the raw start from first:range(), applying
+            // #offset! only to the end obtained from ts.get_range(last).
+            for pred in q.general_predicates(m.pattern_index) {
+                use tree_sitter::QueryPredicateArg::{Capture, String};
+                if pred.operator.as_ref() == "offset!" {
+                    if let [Capture(i), _, _, String(dr), String(dc), ..] = pred.args.as_ref() {
+                        if *i == idx {
+                            er += dr.parse::<i32>().unwrap_or(0) as i64;
+                            ec += dc.parse::<i32>().unwrap_or(0) as i64;
+                        }
                     }
                 }
             }
-            MatchType::Mid => {
-                if !info.symbols.contains_key(&id) {
-                    info.symbols.insert(id, m.identifier.clone());
-                    info.mid.push(i);
-                }
+            // Keep the original half-open range even when the node ends
+            // at column zero on the next row. Scope lookups compare this
+            // against actual parent node positions.
+            let range = (sr, sc, er, ec);
+            if mtype == MatchType::Scope {
+                out.scopes[identifier].insert(range);
+                continue;
             }
-            _ => {}
+            if !seen.insert(range) {
+                continue;
+            }
+            let length = byte_at(&bt.source.line_starts, bytes.len(), er, ec) as i64
+                - first.start_byte() as i64;
+            out.delims.push(TsMatch {
+                identifier,
+                mtype,
+                range,
+                length,
+                last_node: (last.start_byte(), last.end_byte()),
+                scope: OnceCell::new(),
+            });
         }
     }
-    info
-}
-
-fn get_scopes(matches: &[TsMatch]) -> HashMap<String, HashSet<String>> {
-    let mut scopes: HashMap<String, HashSet<String>> = HashMap::new();
-    for m in matches {
-        if m.mtype == MatchType::Scope {
-            scopes
-                .entry(m.identifier.clone())
-                .or_default()
-                .insert(range_id(m.range));
-        }
-    }
-    scopes
-}
-
-/// Walk parents from the match's last node until a node whose raw range id
-/// is a registered scope for `key` (port of containing_scope). Returns
-/// (scope_id, start_row, end_row, end_row, end_col-raw).
-fn containing_scope<'t>(
-    root: Node<'t>,
-    scopes: &HashMap<String, HashSet<String>>,
-    last: (usize, usize),
-    key: &str,
-) -> Option<(String, i64, i64, i64)> {
-    let set = scopes.get(key)?;
-    let mut node = root.descendant_for_byte_range(last.0, last.1)?;
-    loop {
-        let sp = node.start_position();
-        let ep = node.end_position();
-        let id = range_id((
-            sp.row as i64,
-            sp.column as i64,
-            ep.row as i64,
-            ep.column as i64,
-        ));
-        if set.contains(&id) {
-            return Some((id, sp.row as i64, ep.row as i64, ep.column as i64));
-        }
-        match node.parent() {
-            Some(p) => node = p,
-            None => return None,
-        }
-    }
+    // Never publish a partial or cancelled query as a complete cache entry.
+    drop(matches);
+    (!ctx.cancelled() && !cursor.did_exceed_match_limit()).then_some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -846,46 +988,39 @@ fn containing_scope<'t>(
 
 /// Port of M.is_enabled + language resolution. `lang` = filetype for now
 /// (nvim's get_lang only diverges for explicit registrations).
-pub fn active_lang(state: &State, gopts: &GOpts, buf: &Buffer) -> Option<String> {
+pub(crate) fn active_lang(
+    state: &State,
+    gopts: &GOpts,
+    buf: &Buffer,
+    total: usize,
+) -> Option<String> {
     if !gopts.ts_enabled {
         return None;
     }
     // Oversized-buffer guard: parsing a big file can exceed the parser's
-    // timeout budget, and the classic engine is orders of cheaper there.
-    if gopts.ts_max_lines > 0 && buf.line_count().unwrap_or(0) > gopts.ts_max_lines {
+    // timeout budget, and the classic engine is much cheaper there.
+    if gopts.ts_max_lines > 0 && total > gopts.ts_max_lines {
         return None;
     }
     let bufnr = buf.handle();
-    // Report a buffer whose parse failed as inactive, not merely unparseable.
-    // The caller derives TsWords from this verdict, and a Some here blanks
-    // b:match_words - which would leave the classic fallback that runs when the
-    // tree is missing with &matchpairs only, silently losing every keyword
-    // delimiter. Checked before the verdict cache so it takes effect on the
-    // very next operation after the failure.
-    if state.ts.borrow().parse_failed.contains(&bufnr) {
-        return None;
-    }
-    let ft: String = crate::nvimrs::get_option_as("filetype", bufnr, 0).unwrap_or_default();
-    if ft.is_empty() {
+    let ft: String = crate::nvimrs::option_string("filetype", bufnr, 0)?;
+    // Composite filetypes such as html.glimmer use the main grammar.
+    let lang = ft.split('.').next()?;
+    if lang.is_empty() || gopts.ts_disabled.iter().any(|s| s == &ft || s == lang) {
         return None;
     }
     {
         let ts = state.ts.borrow();
+        if ts.parse_failed.get(&bufnr).is_some_and(|s| s == lang) {
+            return None;
+        }
         if let Some((cached_ft, verdict)) = ts.verdicts.get(&bufnr) {
             if *cached_ft == ft {
                 return verdict.clone();
             }
         }
     }
-    let lang = ft.clone();
-    let verdict = (|| -> Option<String> {
-        if gopts.ts_disabled.iter().any(|d| *d == lang) {
-            return None;
-        }
-        language(state, &lang)?;
-        query(state, &lang)?;
-        Some(lang)
-    })();
+    let verdict = query(state, lang).map(|_| lang.to_owned());
     state
         .ts
         .borrow_mut()
@@ -932,120 +1067,159 @@ fn side_of(mt: MatchType) -> Side {
     }
 }
 
-/// Port of M.get_delim: find the treesitter delim for the position given
-/// by `opts.at` (or the window cursor).
-pub fn get_delim(
-    state: &State,
-    gopts: &GOpts,
-    buf: &Buffer,
-    bufnr: i32,
-    lang: &str,
-    opts: &GetDelimOpts,
-) -> Option<Delim> {
-    let (tree, text, line_starts, tick) = ensure_tree(state, bufnr, buf)?;
-    let q = query(state, lang)?;
-    let nlines = line_starts.len().saturating_sub(1).max(1);
-
-    let cur = match opts.at {
-        Some(p) => p,
-        None => {
-            let w = api::get_current_win();
-            let (r, c) = w.get_cursor().ok()?;
-            crate::types::Pos::new(r, c + 1)
-        }
+/// Locate a seed without moving the window cursor.
+pub(crate) fn get_delim(ctx: &Ctx, opts: &GetDelimOpts) -> Option<Delim> {
+    let cur = opts.at.or_else(|| ctx.cursor())?;
+    let row = cur.lnum.checked_sub(1)?;
+    let col = opts.cursor_byte(ctx, cur)?;
+    let distance = if opts.stopline == 0 {
+        ctx.gopts.ts_stopline
+    } else {
+        ctx.gopts.ts_stopline.min(opts.stopline)
     };
-    let cur_row0 = cur.lnum.saturating_sub(1) as i64;
-
-    let stopline = gopts.ts_stopline;
-    let srow = (cur_row0 - stopline as i64).max(0) as usize;
-    let erow = ((cur_row0 + stopline as i64).max(0) as usize).min(nlines);
-
-    let matches = collect_matches(&tree, &text, &line_starts, &q, srow, erow);
-    if matches.is_empty() {
-        return None;
+    let rows = query_rows(row, distance, ctx.lines.total, None)?;
+    let root = ctx.tree()?;
+    let point = Point::new(row, col);
+    let tree = root.at(ctx, point);
+    let result = find_delim(tree, ctx, opts, point, &rows);
+    if result.is_some() || opts.direction == Direction::Current || std::ptr::eq(root, tree) {
+        return result;
     }
-    let active = get_active(&matches, gopts.ts_enable_quotes);
-    let scopes = get_scopes(&matches);
-    let root = tree.root_node();
 
-    let mut sel: Option<(usize, MatchType)> = None;
-    if opts.direction == Direction::Current {
-        let cur_col0 = cur.cnum.saturating_sub(1) as i64;
-        let mut smallest: i64 = i64::MAX;
-        for mt in sides_for(&opts.side) {
-            if *mt == MatchType::Mid && gopts.delim_nomids {
+    // Next/prev can cross paragraphs (or fences of the same language).
+    // Visit adjacent regions in distance order only on a miss, staying
+    // inside the original search window. Never reparse the whole document.
+    let forward = opts.direction == Direction::Next;
+    let regions = root.markdown.get()?;
+    let first = regions.partition_point(|r| {
+        if forward {
+            r.range.start_point <= point
+        } else {
+            r.range.end_point <= Point::new(rows.start, 0)
+        }
+    });
+    let last = regions.partition_point(|r| {
+        if forward {
+            r.range.start_point.row < rows.end
+        } else {
+            r.range.end_point <= point
+        }
+    });
+    let mut regions = regions
+        .get(first..last)?
+        .iter()
+        .filter(|r| r.lang == tree.lang);
+    let start = Instant::now();
+    while let Some(region) = if forward {
+        regions.next()
+    } else {
+        regions.next_back()
+    } {
+        if ctx.cancelled() || start.elapsed() >= PARSE_TIMEOUT {
+            return None;
+        }
+        let other = root.at(ctx, region.range.start_point);
+        if other.lang == tree.lang {
+            if let Some(d) = find_delim(other, ctx, opts, point, &rows) {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
+fn find_delim(
+    tree: &BufTree,
+    ctx: &Ctx,
+    opts: &GetDelimOpts,
+    point: Point,
+    rows: &Range<usize>,
+) -> Option<Delim> {
+    let Point { row, column: col } = point;
+    let limit = tree.rows.start.max(rows.start)..tree.rows.end.min(rows.end);
+    let mut probe = match opts.direction {
+        Direction::Current => row,
+        Direction::Next => row.max(limit.start),
+        Direction::Prev => row.min(limit.end.checked_sub(1)?),
+    };
+    while limit.contains(&probe) && !ctx.cancelled() {
+        // Each block covers every capture starting there. Once a candidate
+        // wins, no farther block can contain a closer starting position.
+        let window = tree.window(ctx, row, Some(probe..probe + 1))?;
+        if let Some(info) = best_in_window(&window, ctx, opts, (row as i64, col as i64), &limit) {
+            return make_delim(tree, ctx, opts, &window, info);
+        }
+        probe = match opts.direction {
+            Direction::Current => break,
+            Direction::Next => window.rows.end,
+            Direction::Prev => window.rows.start.checked_sub(1)?,
+        };
+    }
+    None
+}
+
+fn best_in_window<'a>(
+    window: &'a MatchWindow,
+    ctx: &Ctx,
+    opts: &GetDelimOpts,
+    pos: (i64, i64),
+    limit: &Range<usize>,
+) -> Option<&'a TsMatch> {
+    let mut best: Option<&TsMatch> = None;
+    for &side in sides_for(&opts.side) {
+        if opts.direction == Direction::Current && side == MatchType::Mid && ctx.gopts.delim_nomids
+        {
+            continue;
+        }
+        for m in window.delims.iter().filter(|m| m.mtype == side) {
+            let start = (m.range.0, m.range.1);
+            // A parent match may also return captures in another block.
+            // Only a current lookup can use a range starting before it.
+            if opts.direction != Direction::Current
+                && (!window.rows.contains(&(start.0 as usize))
+                    || !limit.contains(&(start.0 as usize)))
+            {
                 continue;
             }
-            let list = match mt {
-                MatchType::Open => &active.open,
-                MatchType::Mid => &active.mid,
-                _ => &active.close,
-            };
-            for &i in list {
-                let m = &matches[i];
-                if is_in_range(m, cur_row0, cur_col0) && m.length < smallest {
-                    smallest = m.length;
-                    sel = Some((i, *mt));
+            let better = match opts.direction {
+                Direction::Current => {
+                    is_in_range(m, pos.0, pos.1) && best.is_none_or(|b| m.length < b.length)
                 }
-            }
-        }
-    } else {
-        let max_col: i64 = 100_000;
-        let cur_pos = max_col * cur_row0 + (cur.cnum.saturating_sub(1) as i64);
-        let mut closest_dist = i64::MAX;
-        for mt in sides_for(&opts.side) {
-            let list = match mt {
-                MatchType::Open => &active.open,
-                MatchType::Mid => &active.mid,
-                _ => &active.close,
-            };
-            for &i in list {
-                let m = &matches[i];
-                let pos = max_col * m.range.0 + m.range.1;
-                let ok = if opts.direction == Direction::Next {
-                    pos >= cur_pos
-                } else {
-                    pos <= cur_pos
-                };
-                if ok {
-                    let dist = (pos - cur_pos).abs();
-                    if dist < closest_dist {
-                        closest_dist = dist;
-                        sel = Some((i, *mt));
-                    }
+                Direction::Next => {
+                    start >= pos && best.is_none_or(|b| start < (b.range.0, b.range.1))
                 }
+                Direction::Prev => {
+                    start <= pos && best.is_none_or(|b| start > (b.range.0, b.range.1))
+                }
+            };
+            if better {
+                best = Some(m);
             }
         }
     }
+    best
+}
 
-    let (idx, mt) = sel?;
-    let info = &matches[idx];
-    let key = info.identifier.clone();
-    let scope = containing_scope(root, &scopes, info.last_node, &key)?;
-
-    let id = {
-        let mut ts = state.ts.borrow_mut();
-        ts.next_id += 1;
-        ts.next_id
-    };
+fn make_delim(
+    tree: &BufTree,
+    ctx: &Ctx,
+    opts: &GetDelimOpts,
+    window: &MatchWindow,
+    info: &TsMatch,
+) -> Option<Delim> {
+    let scope = window.containing_scope(&tree.tree, info)?;
     let cached = CachedDelim {
-        bufnr,
-        tick,
-        info_id: range_id(info.range),
-        row: info.range.0,
-        col: info.range.1,
-        key: key.clone(),
-        scope_id: scope.0.clone(),
-        search_rows: (scope.1, scope.2),
-        scope_end: (scope.2, scope.3),
+        bufnr: ctx.buf.handle(),
+        tick: ctx.lines.tick,
+        range: info.range,
+        key: info.identifier,
+        scope,
     };
-    state.ts.borrow_mut().put_cached(id, cached);
-
     Some(Delim {
         lnum: (info.range.0 + 1).max(0) as usize,
         cnum: (info.range.1 + 1).max(0) as usize,
-        match_: info.text.clone(),
-        side: side_of(mt),
+        match_: tree.text(info),
+        side: side_of(info.mtype),
         set: TS_SET,
         word_id: 0,
         skip: false,
@@ -1054,118 +1228,61 @@ pub fn get_delim(
         augment_unresolved: Default::default(),
         highlighting: opts.highlighting,
         match_index: 0,
-        ts_id: id,
+        ts: Some(Rc::new(cached)),
     })
 }
 
-/// Port of M.get_matching: sibling delimiters of the cached seed within
-/// the same scope. Returns (text, lnum, cnum) triples like the classic
-/// get_matching_raw.
-pub fn get_matching(
-    state: &State,
-    gopts: &GOpts,
-    buf: &Buffer,
-    bufnr: i32,
-    lang: &str,
-    ts_id: u64,
+/// Collect sibling delimiters in the seed's own scope.
+pub(crate) fn get_matching(
+    ctx: &Ctx,
+    cached: &CachedDelim,
     down: bool,
 ) -> Vec<(String, usize, usize)> {
-    let cached = match state.ts.borrow().delim_cache.get(&ts_id) {
-        Some(c) if c.bufnr == bufnr => c.clone(),
-        _ => return Vec::new(),
-    };
-    let (tree, text, line_starts, tick) = match ensure_tree(state, bufnr, buf) {
-        Some(t) => t,
-        None => return Vec::new(),
-    };
-    if tick != cached.tick {
-        // stale scope info; the classic engine has the same exposure via
-        // changedtick-invalidated caches
+    if cached.bufnr != ctx.buf.handle() || cached.tick != ctx.lines.tick {
         return Vec::new();
     }
-    let q = match query(state, lang) {
-        Some(q) => q,
-        None => return Vec::new(),
+    let Some(tree) = ctx.tree() else {
+        return Vec::new();
     };
-    let nlines = line_starts.len().saturating_sub(1).max(1);
-    let cur_row0 = cached.row.max(0) as usize;
-    let stopline = gopts.ts_stopline;
-    let srow = (cur_row0.saturating_sub(stopline)).max(0);
-    let erow = (cur_row0 + stopline).min(nlines);
-
-    let matches = collect_matches(&tree, &text, &line_starts, &q, srow, erow);
-    let active = get_active(&matches, gopts.ts_enable_quotes);
-    let scopes = get_scopes(&matches);
-    let root = tree.root_node();
-
-    let sides: &[MatchType] = if gopts.delim_nomids {
-        if down {
-            &[MatchType::Close]
-        } else {
-            &[MatchType::Open]
-        }
-    } else if down {
-        &[MatchType::Mid, MatchType::Close]
+    let (start, _, end, end_col) = cached.scope;
+    let row = cached.range.0.max(0) as usize;
+    let tree = tree.at(ctx, Point::new(row, cached.range.1.max(0) as usize));
+    let required = start as usize..end as usize + 1;
+    let Some(window) = tree.window(ctx, row, Some(required)) else {
+        return Vec::new();
+    };
+    let counterpart = if down {
+        MatchType::Close
     } else {
-        &[MatchType::Mid, MatchType::Open]
+        MatchType::Open
     };
-
-    let mut out: Vec<(String, usize, usize)> = Vec::new();
+    let mut out = Vec::new();
     let mut got_close = false;
-    for mt in sides {
-        let list = match mt {
-            MatchType::Open => &active.open,
-            MatchType::Mid => &active.mid,
-            _ => &active.close,
-        };
-        for &i in list {
-            if state.perf.timeout_check() {
-                return Vec::new();
-            }
-            let m = &matches[i];
-            let id = range_id(m.range);
-            if id == cached.info_id {
-                continue;
-            }
-            if active.symbols.get(&id).map(|s| s.as_str()) != Some(cached.key.as_str()) {
-                continue;
-            }
-            let (row, col) = (m.range.0, m.range.1);
-            let after = row > cached.row || (row == cached.row && col > cached.col);
-            let before = row < cached.row || (row == cached.row && col < cached.col);
-            if !(if down { after } else { before }) {
-                continue;
-            }
-            if row < cached.search_rows.0 || row > cached.search_rows.1 {
-                continue;
-            }
-            let scope = match containing_scope(root, &scopes, m.last_node, &cached.key) {
-                Some(s) => s,
-                None => continue,
-            };
-            if scope.0 != cached.scope_id {
-                continue;
-            }
-            out.push((
-                m.text.clone(),
-                (row + 1).max(0) as usize,
-                (col + 1).max(0) as usize,
-            ));
-            if *mt == MatchType::Close {
-                got_close = true;
-            }
+    for m in &window.delims {
+        if m.mtype != counterpart && (ctx.gopts.delim_nomids || m.mtype != MatchType::Mid) {
+            continue;
         }
+        let (row, col, _, _) = m.range;
+        if row < start || row > end || m.identifier != cached.key {
+            continue;
+        }
+        let seed = (cached.range.0, cached.range.1);
+        if (down && (row, col) <= seed) || (!down && (row, col) >= seed) {
+            continue;
+        }
+        if ctx.cancelled() {
+            return Vec::new();
+        }
+        if window.containing_scope(&tree.tree, m) != Some(cached.scope) {
+            continue;
+        }
+        out.push((tree.text(m), (row + 1) as usize, (col + 1).max(0) as usize));
+        got_close |= m.mtype == MatchType::Close;
     }
-
-    out.sort_by(|a, b| (a.1, a.2).cmp(&(b.1, b.2)));
-
+    out.sort_by_key(|m| (m.1, m.2));
     if down && !got_close {
-        // no stop marker: empty-match sentinel at the scope end
-        out.push((
-            String::new(),
-            (cached.scope_end.0 + 1).max(0) as usize,
-            (cached.scope_end.1 + 1).max(0) as usize,
-        ));
+        // Empty-match sentinel at the scope end.
+        out.push((String::new(), end as usize + 1, end_col as usize + 1));
     }
     out
 }
@@ -1175,6 +1292,7 @@ pub fn invalidate(state: &State, bufnr: Option<i32>) {
     let mut ts = state.ts.borrow_mut();
     match bufnr {
         Some(b) => {
+            ts.changes.remove(&b);
             ts.trees.remove(&b);
             ts.verdicts.remove(&b);
             ts.parse_failed.remove(&b);
@@ -1183,32 +1301,57 @@ pub fn invalidate(state: &State, bufnr: Option<i32>) {
             ts.trees.clear();
             ts.verdicts.clear();
             ts.parse_failed.clear();
-            ts.delim_cache.clear();
-            ts.cache_order.clear();
+            ts.lang_failed.clear();
             ts.queries.clear();
             ts.query_failed.clear();
         }
     }
 }
 
-#[allow(dead_code)]
-fn path_exists(p: &Path) -> bool {
-    p.is_file()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::diff_edit;
+    use super::{diff_edit, query_rows, InputEdit, Point, Source};
 
-    // Every byte offset handed back must sit on a char boundary, or the slices
-    // in diff_edit/point_of_lines panic and tree-sitter gets a corrupt edit.
+    fn edit(old: &str, new: &str) -> Option<InputEdit> {
+        let source = |text: &str| Source {
+            text: text.to_owned(),
+            line_starts: std::iter::once(0)
+                .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+                .collect(),
+        };
+        diff_edit(&source(old), &source(new))
+    }
+
+    #[test]
+    fn edit_positions_use_byte_columns_and_the_eof_sentinel() {
+        let e = edit("a\n界x\nz\n", "a\n界\nzz\nz\n").unwrap();
+        assert_eq!(e.start_position, Point::new(1, 3));
+        assert_eq!(e.old_end_position, Point::new(1, 4));
+        assert_eq!(e.new_end_position, Point::new(2, 2));
+        let e = edit("a\n", "a\nb\n").unwrap();
+        assert_eq!(e.start_position, Point::new(1, 0));
+        assert_eq!(e.new_end_position, Point::new(2, 0));
+        let e = edit("a\nb\n", "a\n").unwrap();
+        assert_eq!(e.old_end_position, Point::new(2, 0));
+        assert_eq!(e.new_end_position, Point::new(1, 0));
+    }
+
+    #[test]
+    fn query_windows_cover_requested_rows_within_bounds() {
+        assert_eq!(query_rows(63, 400, 160, Some(63..64)), Some(0..64));
+        assert_eq!(query_rows(64, 400, 160, Some(63..129)), Some(0..160));
+        assert_eq!(query_rows(64, 4, 160, Some(63..129)), Some(60..69));
+        assert_eq!(query_rows(1, 4, 160, None), Some(0..6));
+        assert_eq!(query_rows(154, 0, 160, None), Some(154..155));
+        assert_eq!(query_rows(160, 20, 160, None), None);
+    }
 
     #[test]
     fn prefix_walk_snaps_to_char_boundaries() {
         // '┐' (E2 94 90) vs '│' (E2 94 82): the walk stops on the third byte
         let old = "```\n┌─a─┐\n```\n";
         let new = "```\n┌─a─│\n```\n";
-        let e = diff_edit(old, new).expect("texts differ");
+        let e = edit(old, new).expect("texts differ");
         assert!(old.is_char_boundary(e.start_byte), "start={}", e.start_byte);
         assert!(
             old.is_char_boundary(e.old_end_byte),
@@ -1228,7 +1371,7 @@ mod tests {
         // backwards walk stops inside both chars
         let old = "x─";
         let new = "x一";
-        let e = diff_edit(old, new).expect("texts differ");
+        let e = edit(old, new).expect("texts differ");
         assert!(
             old.is_char_boundary(e.old_end_byte),
             "old_end={}",
@@ -1243,6 +1386,6 @@ mod tests {
 
     #[test]
     fn identical_text_is_no_edit() {
-        assert!(diff_edit("a─b", "a─b").is_none());
+        assert!(edit("a─b", "a─b").is_none());
     }
 }

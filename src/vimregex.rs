@@ -130,6 +130,8 @@ pub struct PrefixCheck {
 pub struct Translated {
     /// fancy-regex pattern; match extent equals vim's match extent.
     pub pattern: String,
+    /// Conservative upper bound on the byte length of a match, when known.
+    pub max_bytes: Option<usize>,
     /// Variable-width lookbehind obligations, all anchored at match start.
     pub prefix_checks: Vec<PrefixCheck>,
     pub warnings: Vec<String>,
@@ -185,14 +187,15 @@ pub fn first_bytes(re: &str, ignorecase: bool) -> Option<FirstBytes> {
     fb_node(&ast, ic)
 }
 
-fn fb_insert_lit(fb: &mut FirstBytes, b: u8, ic: bool) {
-    fb.insert(b);
-    if ic && b.is_ascii_alphabetic() {
-        fb.insert(if b.is_ascii_lowercase() {
-            b - 32
-        } else {
-            b + 32
-        });
+/// A Raw node can also be a wildcard, a character class, or a word-class
+/// placeholder. Only take byte/prefix shortcuts for proven literal atoms.
+fn raw_literal(s: &str) -> Option<char> {
+    let mut chars = s.chars();
+    match (chars.next()?, chars.next(), chars.next()) {
+        ('.', None, _) => None,
+        (c, None, _) => Some(c),
+        ('\\', Some(c), None) if c.is_ascii_punctuation() => Some(c),
+        _ => None,
     }
 }
 
@@ -210,20 +213,19 @@ fn fb_node(n: &Node, ic: bool) -> Option<FirstBytes> {
         | Node::Lookahead { .. }
         | Node::Lookbehind { .. } => Some(FirstBytes::empty()),
         Node::Raw(s) => {
-            let b = s.as_bytes();
-            if b.is_empty() {
-                return Some(FirstBytes::empty());
-            }
+            let c = raw_literal(s)?;
             let mut fb = FirstBytes::empty();
-            if b[0] == b'\\' {
-                match b.get(1) {
-                    // escaped punctuation is that literal character
-                    Some(&c) if c.is_ascii_punctuation() => fb.insert(c),
-                    // \s \d \w ... : undetermined
-                    _ => return None,
+            let b = c.encode_utf8(&mut [0; 4]).as_bytes()[0];
+            if ic && !b.is_ascii() {
+                return None;
+            }
+            fb.insert(b);
+            if ic && b.is_ascii_alphabetic() {
+                fb.insert(b ^ 0x20);
+                // Unicode simple case folding also equates e.g. k and K.
+                for b in 0xc2..=0xf4 {
+                    fb.insert(b);
                 }
-            } else {
-                fb_insert_lit(&mut fb, b[0], ic);
             }
             Some(fb)
         }
@@ -232,10 +234,7 @@ fn fb_node(n: &Node, ic: bool) -> Option<FirstBytes> {
         Node::Group { alt, .. } | Node::Alt(alt) | Node::Optional { alt } => {
             let mut fb = FirstBytes::empty();
             for a in alt {
-                match fb_node(a, ic) {
-                    None => return None,
-                    Some(s) => fb.merge(&s),
-                }
+                fb.merge(&fb_node(a, ic)?);
             }
             Some(fb)
         }
@@ -256,10 +255,7 @@ fn fb_concat(nodes: &[Node], ic: bool) -> Option<FirstBytes> {
         .unwrap_or(0);
     let mut acc = FirstBytes::empty();
     for n in &nodes[start..] {
-        match fb_node(n, ic) {
-            None => return None,
-            Some(s) => acc.merge(&s),
-        }
+        acc.merge(&fb_node(n, ic)?);
         if min_size(n) > 0 {
             break;
         }
@@ -305,17 +301,9 @@ fn lp_node(n: &Node, limit: usize) -> (String, bool) {
     let mut out = String::new();
     match n {
         Node::Raw(s) => {
-            let mut cs = s.chars();
-            while out.len() < limit {
-                match cs.next() {
-                    None => return (out, true),
-                    Some('\\') => match cs.next() {
-                        Some(e) if e.is_ascii_punctuation() => out.push(e),
-                        // \s \d ... : not a literal
-                        _ => return (out, false),
-                    },
-                    Some(c) => out.push(c),
-                }
+            if let Some(c) = raw_literal(s).filter(|c| c.len_utf8() <= limit) {
+                out.push(c);
+                return (out, true);
             }
             (out, false)
         }
@@ -380,7 +368,9 @@ fn lp_node(n: &Node, limit: usize) -> (String, bool) {
             None => (out, false),
         },
         Node::Quantified { atom, q, .. } => match q {
-            Quant::Plus | Quant::Range(1, _) => lp_node(atom, limit),
+            Quant::Range(1, Some(1)) => lp_node(atom, limit),
+            // A second repetition can intervene before the next literal.
+            Quant::Plus | Quant::Range(1.., _) => (lp_node(atom, limit).0, false),
             _ => (out, false),
         },
         _ => (out, false),
@@ -448,6 +438,7 @@ pub fn translate(re: &str, opts: &Opts) -> Result<Translated> {
     emit(&ast, &mut out, &mut ec)?;
     Ok(Translated {
         pattern: out,
+        max_bytes: max_bytes(&ast),
         prefix_checks: ec.prefix_checks,
         warnings: p.warnings,
     })
@@ -487,14 +478,7 @@ impl Parser {
     }
 
     fn starts(&self, s: &str) -> bool {
-        let mut j = self.i;
-        for c in s.chars() {
-            if self.cs.get(j) != Some(&c) {
-                return false;
-            }
-            j += 1;
-        }
-        true
+        self.starts_at(0, s)
     }
 
     fn eat(&mut self, n: usize) {
@@ -636,14 +620,9 @@ impl Parser {
     }
 
     fn starts_at(&self, off: usize, s: &str) -> bool {
-        let mut j = self.i + off;
-        for c in s.chars() {
-            if self.cs.get(j) != Some(&c) {
-                return false;
-            }
-            j += 1;
-        }
-        true
+        s.chars()
+            .enumerate()
+            .all(|(index, c)| self.peek_at(off + index) == Some(c))
     }
 
     fn parse_quantified(&mut self, atom: Node) -> Result<Node> {
@@ -754,7 +733,7 @@ impl Parser {
     }
 
     fn at_branch_end(&self) -> bool {
-        matches!(self.peek(), None)
+        self.peek().is_none()
             || self.starts(r"\|")
             || self.starts(r"\)")
             || self.starts(r"\&")
@@ -1247,9 +1226,41 @@ fn min_size(n: &Node) -> usize {
             Quant::Plus => min_size(atom),
             Quant::Range(a, _) => min_size(atom).saturating_mul(*a as usize),
         },
-        Node::Concat(v) => v.iter().map(min_size).sum(),
+        Node::Concat(v) => v.iter().map(min_size).fold(0, usize::saturating_add),
         Node::Alt(v) => v.iter().map(min_size).min().unwrap_or(0),
         Node::Conj(v) => v.last().map(min_size).unwrap_or(0),
+    }
+}
+
+/// Bound the starts that can cover a given cursor byte. Count up to four
+/// bytes per Unicode scalar, including case-folded matches. Raw fragments
+/// are single atoms or escaped literals, so their source length safely
+/// overestimates the number of scalars. Unknown or overflowing bounds
+/// simply leave the entire line eligible.
+fn max_bytes(n: &Node) -> Option<usize> {
+    match n {
+        Node::Empty
+        | Node::AnchorStart
+        | Node::AnchorEnd
+        | Node::WordStart
+        | Node::WordEnd
+        | Node::MatchStart
+        | Node::MatchEnd
+        | Node::Lookahead { .. }
+        | Node::Lookbehind { .. } => Some(0),
+        Node::Raw(s) => s.len().checked_mul(4),
+        Node::Class(_) => Some(4),
+        Node::Backref(_) => None,
+        Node::Concat(v) | Node::Group { alt: v, .. } | Node::Optional { alt: v } => v
+            .iter()
+            .try_fold(0usize, |sum, a| sum.checked_add(max_bytes(a)?)),
+        Node::Alt(v) => v.iter().try_fold(0, |max, a| Some(max.max(max_bytes(a)?))),
+        Node::Conj(v) => max_bytes(v.last()?),
+        Node::Quantified { atom, q, .. } => match q {
+            Quant::Quest => max_bytes(atom),
+            Quant::Range(_, Some(limit)) => max_bytes(atom)?.checked_mul(*limit as usize),
+            _ => None,
+        },
     }
 }
 
@@ -1686,13 +1697,9 @@ pub fn get_capture_groups(s: &str) -> Vec<(usize, CaptureGroup)> {
             }
             let end = i;
             let gstr = s[start..end].to_string();
-            let cgstack: Vec<usize> = stack.iter().map(|x| x.0).filter(|x| *x > 0).collect();
-            let depth = cgstack.len() + 1;
-            let parent = if cgstack.len() >= 1 {
-                *cgstack.last().unwrap()
-            } else {
-                0
-            };
+            let mut groups = stack.iter().map(|x| x.0).filter(|x| *x > 0);
+            let depth = groups.clone().count() + 1;
+            let parent = groups.next_back().unwrap_or(0);
             out.push((
                 n,
                 CaptureGroup {
@@ -1756,26 +1763,26 @@ pub fn fill_backrefs_vim(re: &str, groups: &std::collections::HashMap<u32, Strin
     let mut out = String::new();
     let mut i = 0;
     while i < cs.len() {
-        if cs[i] == '\\' && not_bslash_char(&cs, i) {
-            if i + 1 < cs.len() && cs[i + 1].is_ascii_digit() && cs[i + 1] != '0' {
-                let n = cs[i + 1] as u32 - '0' as u32;
-                match groups.get(&n) {
-                    Some(text) => {
-                        // Escape the characters that are special in vim-magic
-                        // syntax so the captured text matches literally
-                        // (equivalent of vim's `\V<escaped>\m`).
-                        for c in text.chars() {
-                            if "\\^$.*[]".contains(c) {
-                                out.push('\\');
-                            }
-                            out.push(c);
-                        }
+        if cs[i] == '\\'
+            && not_bslash_char(&cs, i)
+            && i + 1 < cs.len()
+            && cs[i + 1].is_ascii_digit()
+            && cs[i + 1] != '0'
+        {
+            let n = cs[i + 1] as u32 - '0' as u32;
+            if let Some(text) = groups.get(&n) {
+                // Escape the characters that are special in vim-magic
+                // syntax so the captured text matches literally
+                // (equivalent of vim's `\V<escaped>\m`).
+                for c in text.chars() {
+                    if "\\^$.*[]".contains(c) {
+                        out.push('\\');
                     }
-                    None => {}
+                    out.push(c);
                 }
-                i += 2;
-                continue;
             }
+            i += 2;
+            continue;
         }
         out.push(cs[i]);
         i += 1;
@@ -1812,6 +1819,26 @@ mod tests {
             t(r"\<el\%[seif]\>"),
             r"(?<!\w)(?=\w)el(?:s(?:e(?:i(?:f)?)?)?)?(?<=\w)(?!\w)"
         );
+    }
+
+    #[test]
+    fn match_width_bounds_cover_anchors_and_unicode() {
+        for (pattern, text) in [
+            (r"^\%(wh\%[ile]\|for\)$", "while"),
+            (r"\<\ck\>", "K"),
+            (r".\{2,5}", "😀😄🍵🪶🎨"),
+            (r"\%(b\@!a\)\{2}", "aa"),
+            (r"\%([a-z]\+\)\@=abc", "abc"),
+            (r"x\zsy\zez", "xyz"),
+        ] {
+            let t = tt(pattern);
+            let re = fancy_regex::Regex::new(&t.pattern).unwrap();
+            let matched = re.find(text).unwrap().unwrap();
+            assert!(t.max_bytes.unwrap() >= matched.as_str().len(), "{pattern}");
+        }
+        for pat in [r"a*", r"b\+", r"\(abc\)\1", r"\%(x\|y\+\)"] {
+            assert_eq!(tt(pat).max_bytes, None, "{pat}");
+        }
     }
 
     #[test]
@@ -1968,7 +1995,7 @@ mod tests {
 
     #[test]
     fn literal_prefix_works() {
-        let lp = |re: &str| literal_prefix(re, false, 16).map(|(s, ic)| (s, ic));
+        let lp = |re: &str| literal_prefix(re, false, 16);
         assert_eq!(lp(r"\<endif\>"), Some(("endif".to_string(), false)));
         assert_eq!(lp(r"\<el\%[seif]\>"), Some(("el".to_string(), false)));
         assert_eq!(
@@ -1985,6 +2012,23 @@ mod tests {
             literal_prefix(r"\cfoo", false, 16),
             Some(("foo".to_string(), true))
         );
+    }
+
+    #[test]
+    fn prefilters_never_treat_classes_or_repetitions_as_literals() {
+        for pat in [r".x", r"\w\+", r"\k", r"\a", r"\u", r"\_."] {
+            assert!(first_bytes(pat, false).is_none(), "{pat}");
+            assert_eq!(literal_prefix(pat, false, 16), None, "{pat}");
+        }
+        for pat in [r"a\+b", r"a\{1,3}b", r"a.b"] {
+            assert_eq!(literal_prefix(pat, false, 16), Some(("a".into(), false)));
+        }
+        assert_eq!(
+            literal_prefix(r"a\.b", false, 16),
+            Some(("a.b".into(), false))
+        );
+        assert!(first_bytes("k", true).unwrap().contains("K".as_bytes()[0]));
+        assert!(first_bytes("É", true).is_none());
     }
 
     #[test]

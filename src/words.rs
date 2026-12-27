@@ -321,12 +321,12 @@ fn parse_set(
         augments.insert(j, curaug.clone());
     }
 
-    for i in 1..n {
+    for (i, word) in words_backref.iter_mut().enumerate().skip(1) {
         // get rid of capture groups in this pattern
-        words_backref[i] = remove_capture_groups(&words_backref[i]);
+        *word = remove_capture_groups(word);
 
         // needed \1, \2, ... backrefs, in order of appearance
-        let needed_groups = find_backrefs(&words_backref[i]);
+        let needed_groups = find_backrefs(word);
 
         let mut renu: BTreeMap<Grp, Grp> = BTreeMap::new();
         // cg2 persists across bref iterations within this word; prev_max is
@@ -340,17 +340,17 @@ fn parse_set(
 
             // turn the first `\bref` into the capture group string
             if let Some(g) = cg.get(&bref) {
-                words_backref[i] = replace_first_backref(&words_backref[i], bref, &g.str);
+                *word = replace_first_backref(word, bref, &g.str);
             }
 
             // count the number of inserted groups
             let prev_max = cg2.keys().max().copied().unwrap_or(0);
-            cg2 = get_capture_groups(&words_backref[i])
+            cg2 = get_capture_groups(word)
                 .into_iter()
                 .map(|(k, v)| (k as Grp, v))
                 .collect();
 
-            for (&cg2_i, _) in &cg2 {
+            for &cg2_i in cg2.keys() {
                 if cg2_i > prev_max {
                     renu.insert(cg2_i, bref + cg2_i - 1 - prev_max);
                 }
@@ -359,7 +359,7 @@ fn parse_set(
             // renumber any remaining `\bref` occurrences
             let renumbered = renu.iter().find(|(_, &v)| v == bref).map(|(&k, _)| k);
             if let Some(local) = renumbered {
-                words_backref[i] = replace_all_backref(&words_backref[i], bref, local);
+                *word = replace_all_backref(word, bref, local);
             }
         }
         group_renumber.insert(i, renu);
@@ -421,11 +421,7 @@ fn parse_set(
                 aug.inputmap.insert(in_grp, out_grp);
                 remaining_out.remove(&out_grp);
             }
-            let mut counter: Grp = 1;
-            for out_grp in remaining_out {
-                aug.outputmap.insert(counter, out_grp);
-                counter += 1;
-            }
+            aug.outputmap.extend((1..).zip(remaining_out));
             // vim inserts each new aug at the front and fills element [0]
             aug_comp_i.insert(0, aug);
         }

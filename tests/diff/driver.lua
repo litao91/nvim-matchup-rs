@@ -3,12 +3,13 @@
 --   g:engine   = 'rs' | 'orig'
 --   g:repo     = path to nvim-matchup-rs
 --   g:diff_out = output file path
--- Both engines must run with g:matchup_treesitter_enabled = 0 so the
--- original uses its classic engine.
+-- Both processes must use the same value of g:matchup_treesitter_enabled.
 
 local engine = vim.g.engine
 local repo = vim.g.repo
 local out_path = vim.g.diff_out
+local tsv = vim.g.matchup_treesitter_enabled
+local ts = tsv == true or tsv == 1
 
 local sample_names = { 'sample.vim', 'sample.lua', 'sample.c', 'sample.html' }
 if vim.g.diff_filter and vim.g.diff_filter ~= '' then
@@ -67,10 +68,9 @@ if engine == 'rs' then
   -- setup registers the FileType autocmd that applies the native ftplugin
   -- definitions (b:match_words etc.); the raw engine ops below don't need
   -- highlighting, so leave matchparen off to keep the sweep lean.
-  local tsv = vim.g.matchup_treesitter_enabled
   m.setup({
     matchparen = { enable = false },
-    treesitter = { enable = (tsv == true or tsv == 1) },
+    treesitter = { enable = ts },
   })
   api.warmup = function() m.get_delim('current', 'both_all', {}) end
   api.current = function()
@@ -138,11 +138,11 @@ local function precondition()
   }
 end
 
-vim.defer_fn(function()
+local function run()
   local lines = {}
   for _, name in ipairs(sample_names) do
     local path = repo .. '/tests/diff/samples/' .. name
-    vim.cmd('edit ' .. path)
+    vim.cmd('edit ' .. vim.fn.fnameescape(path))
     api.warmup()
     lines[#lines + 1] = vim.json.encode({
       pre = true, f = name, cond = precondition(),
@@ -153,6 +153,13 @@ vim.defer_fn(function()
       local len = #line
       if len == 0 then len = 1 end
       for cnum = 1, len do
+        -- The reference memoizes surroundings by changedtick but can
+        -- evict the Tree-sitter IDs those entries refer to. Rewrite the
+        -- same line in memory for a fresh reference memo at each position.
+        -- Leave the Rust caches warm to exercise their normal lifetime.
+        if ts and engine == 'orig' then
+          assert(vim.fn.setline(lnum, line) == 0)
+        end
         vim.api.nvim_win_set_cursor(0, { lnum, cnum - 1 })
         local rec = {
           f = name, l = lnum, c = cnum,
@@ -165,8 +172,14 @@ vim.defer_fn(function()
         lines[#lines + 1] = vim.json.encode(rec)
       end
     end
+    if ts and engine == 'orig' then vim.bo.modified = false end
   end
-  vim.fn.writefile(lines, out_path)
+  assert(vim.fn.writefile(lines, out_path) == 0)
   print(engine .. ': wrote ' .. #lines .. ' records to ' .. out_path)
-  vim.cmd('qa!')
+end
+
+vim.defer_fn(function()
+  local ok, err = xpcall(run, debug.traceback)
+  if not ok then print(err) end
+  vim.cmd(ok and 'qa!' or 'cq!')
 end, 100)

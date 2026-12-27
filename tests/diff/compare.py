@@ -14,9 +14,16 @@ def load(path):
                 continue
             o = json.loads(line)
             if o.get('pre'):
+                if o['f'] in pre:
+                    raise ValueError(f"duplicate preconditions for {o['f']} in {path}")
                 pre[o['f']] = o['cond']
             else:
-                recs[(o['f'], o['l'], o['c'])] = o
+                key = (o['f'], o['l'], o['c'])
+                if key in recs:
+                    raise ValueError(f'duplicate position {key} in {path}')
+                recs[key] = o
+    if not recs or set(pre) != {f for f, _, _ in recs}:
+        raise ValueError(f'empty or incomplete diff file: {path}')
     return recs, pre
 
 
@@ -27,8 +34,8 @@ def main():
     pre_ok = True
     for f in sorted(set(rs_pre) | set(og_pre)):
         for k in ('match_words', 'match_skip', 'matchpairs', 'ignorecase'):
-            a = rs_pre.get(f, {}).get(k)
-            b = og_pre.get(f, {}).get(k)
+            a = rs_pre[f][k] if f in rs_pre else None
+            b = og_pre[f][k] if f in og_pre else None
             if a != b:
                 pre_ok = False
                 print(f'PRECONDITION MISMATCH {f}.{k}:')
@@ -46,33 +53,20 @@ def main():
 
     mism = Counter()
     examples = defaultdict(list)
-    # treesitter mode only: the original's 150-entry uuid LRU evicts cache
-    # entries that its get_surrounding memo still references, so its walk
-    # degrades to None depending on call history; a fresh-process original
-    # agrees with the rust results at these positions (rs superset)
-    sur_superset = 0
     total = 0
     for k in keys:
         if k not in rs or k not in og:
             continue
         total += 1
         for op in ('cur', 'nxt', 'prv', 'mat', 'sur'):
-            a, b = rs[k].get(op), og[k].get(op)
+            a, b = rs[k][op], og[k][op]
             if a != b:
-                if op == 'sur' and a is not None and b is None:
-                    sur_superset += 1
-                    continue
                 mism[op] += 1
                 if len(examples[op]) < 8:
                     examples[op].append((k, a, b))
 
     print(f'positions compared: {total}')
-    if sur_superset:
-        print(f'NOTE: {sur_superset} sur positions where rust finds the '
-              f'surrounding and the original degrades to None (original '
-              f'LRU-eviction artifact; fresh-process original agrees with '
-              f'rust)')
-    if not mism:
+    if not mism and not missing and pre_ok:
         print('ALL OPS MATCH')
     else:
         for op in ('cur', 'nxt', 'prv', 'mat', 'sur'):

@@ -16,7 +16,9 @@
 use std::rc::Rc;
 
 use nvim_oxi::api::{self, Buffer};
-use nvim_oxi::{Array, Object};
+use nvim_oxi::Array;
+
+use crate::nvimrs::Scope;
 
 use crate::state::{FtConfig, GOpts, State};
 
@@ -36,28 +38,20 @@ struct Ft<'a> {
 }
 
 fn buf_str(buf: &Buffer, name: &str) -> Option<String> {
-    buf.get_var::<String>(name).ok()
+    Scope::Buffer(buf.handle()).text(name)
 }
 
 fn buf_exists(buf: &Buffer, name: &str) -> bool {
-    buf.get_var::<Object>(name).is_ok()
+    Scope::Buffer(buf.handle()).exists(name)
 }
 
 /// Read a buffer-scoped option natively (nvim_get_option_value).
 fn buf_opt(buf: &Buffer, name: &str) -> String {
-    crate::nvimrs::get_option_as::<String>(name, buf.handle(), 0).unwrap_or_default()
+    crate::nvimrs::option_string(name, buf.handle(), 0).unwrap_or_default()
 }
 
-/// Set a buffer option via setbufvar; the value passes through a
-/// single-quoted vimscript literal.
 fn set_buf_opt(buf: &Buffer, name: &str, val: &str) {
-    let v = crate::motion::vim_quote(val);
-    let _ = api::command(&format!(
-        "call setbufvar({}, '&{}', {})",
-        buf.handle(),
-        name,
-        v
-    ));
+    crate::nvimrs::set_option_string(name, buf.handle(), 0, val);
 }
 
 /// The match_words being built, seeded lazily from the runtime base
@@ -297,7 +291,7 @@ fn tex_match_words(gopts: &GOpts, buf: &Buffer) -> String {
     mw.push_str(r"\)");
     mw.push_str(r":\1");
     mw.push_str(r"\%(\\vert\>\||\|\\|\)");
-    mw.push_str(":");
+    mw.push(':');
     mw.push_str(mtopt);
     mw.push_str(r"\1");
     mw.push_str(r"\%(\\r");
@@ -400,16 +394,17 @@ fn tex_setup_match_words(f: &mut Ft) {
 fn ft_tex(f: &mut Ft) {
     // vimtex detection reads external plugin state (not a matchup option):
     // g:vimtex_enabled override, else exists('*vimtex#init')/g:vimtex_version.
-    let vimtex_active = crate::nvimrs::get_var_as::<i64>("vimtex_enabled")
+    let vimtex_active = Scope::Global
+        .number("vimtex_enabled")
         .map(|v| v != 0)
         .unwrap_or_else(|| {
             crate::nvimrs::call_fn_as::<i64>(
                 "exists",
-                &Array::from_iter([Object::from("*vimtex#init")]),
+                &Array::from_iter([crate::nvimrs::literal(c"*vimtex#init")]),
             )
             .unwrap_or(0)
                 != 0
-                || crate::nvimrs::get_var_as::<Object>("vimtex_version").is_some()
+                || Scope::Global.exists("vimtex_version")
         });
     let override_vimtex = matchpref(f.gopts, "tex", "override_vimtex", false);
 
@@ -439,8 +434,9 @@ fn ft_tex(f: &mut Ft) {
 
 /// Apply the filetype definition for `buf` (its `&filetype`), storing the
 /// derived config in Rust (`State.ft_config`) rather than in `b:` vars.
-fn apply(state: &SharedState, buf: &Buffer) {
+pub(crate) fn apply(state: &SharedState, buf: &Buffer) {
     if !buf_exists(buf, "did_ftplugin") {
+        state.set_ft_config(buf.handle(), FtConfig::default());
         return;
     }
     let ft = buf_opt(buf, "filetype");
@@ -467,6 +463,12 @@ fn apply(state: &SharedState, buf: &Buffer) {
         "xml" => ft_xml(&mut f),
         _ => {}
     }
+    if f.cfg.match_words.is_some() {
+        f.cfg.base_words = buf_str(buf, "match_words");
+    }
+    if f.cfg.match_skip.is_some() {
+        f.cfg.base_skip = buf_str(buf, "match_skip");
+    }
     state.set_ft_config(buf.handle(), f.cfg);
 }
 
@@ -474,32 +476,6 @@ fn apply(state: &SharedState, buf: &Buffer) {
 pub fn apply_current(state: &SharedState) {
     let buf = api::get_current_buf();
     apply(state, &buf);
-}
-
-pub fn setup(state: &SharedState) {
-    let group = match api::create_augroup(
-        "matchup_ftplugin",
-        &api::opts::CreateAugroupOpts::builder().clear(true).build(),
-    ) {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    // Native FileType callback (see nvimrs: oxi 0.6's .callback never fires on
-    // nvim 0.13). Applies the ft's definition to the event's buffer.
-    let s = Rc::clone(state);
-    crate::nvimrs::create_autocmd_cb(
-        &["FileType"],
-        group as i32,
-        "*",
-        move |a: nvim_oxi::api::types::AutocmdCallbackArgs| {
-            crate::guard("ac_ftplugin", || {
-                apply(&s, &a.buffer);
-            });
-            false
-        },
-    );
-    // Apply to the current buffer too (its FileType may have fired pre-setup).
-    apply_current(state);
 }
 
 #[cfg(test)]

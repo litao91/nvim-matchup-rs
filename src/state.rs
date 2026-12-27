@@ -2,18 +2,19 @@
 //! skip evaluator, caches, options snapshot and the timeout budget
 //! (port of matchup#loader + matchup#perf).
 
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::Instant;
 
 use fancy_regex::Regex;
+use mlua::{Table, Value};
 use nvim_oxi::api::Buffer;
-use nvim_oxi::conversion::FromObject;
-use nvim_oxi::{Array, Dictionary, Object};
+use nvim_oxi::Array;
 
-use crate::skip::{compile_skip, SkipKind};
+use crate::skip::{compile_skip, MidSkip, SkipKind, SyntaxConstraint};
 use crate::types::Delim;
 use crate::vimregex::{self, translate, Opts};
 use crate::words::*;
@@ -23,6 +24,8 @@ use crate::words::*;
 // ---------------------------------------------------------------------------
 
 pub type SharedRegex = Rc<Regex>;
+pub type PrefixChecks = Vec<(SharedRegex, bool)>;
+type CheckedPattern = (SharedRegex, PrefixChecks, String);
 
 /// A compiled delimiter word (one of open/mid/close of a set).
 pub struct CompiledWord {
@@ -30,18 +33,20 @@ pub struct CompiledWord {
     pub vim: String,
     /// Translated main pattern (no captures), for union scans.
     pub main: String,
+    pub max_bytes: Option<usize>,
     /// Compiled main pattern; None when translation/compilation failed
     /// (the word is then disabled).
     pub scan: Option<SharedRegex>,
     /// Compiled pattern with capture groups, for classification.
     pub classify: Option<SharedRegex>,
     /// Prefix-check obligations: (compiled `(?:X)\z`, negated).
-    pub checks: Vec<(SharedRegex, bool)>,
+    pub checks: PrefixChecks,
     /// Classification variant with hlend processing applied
     /// (only when the word has the hlend flag).
     pub hlend_classify: Option<SharedRegex>,
-    pub hlend_checks: Vec<(SharedRegex, bool)>,
+    pub hlend_checks: PrefixChecks,
     pub has_hlend: bool,
+    pub(crate) syntax: Option<SyntaxConstraint>,
     /// Bytes a match of this word can start with; None = undetermined
     /// (the word is a classify candidate at every position).
     pub first: Option<vimregex::FirstBytes>,
@@ -58,10 +63,36 @@ pub struct CompiledWord {
     pub hlend_req_lits: Vec<String>,
 }
 
+impl CompiledWord {
+    pub(crate) fn classifier(&self, highlighting: bool) -> Option<(&Regex, &PrefixChecks)> {
+        if let Some(hlend) = self.hlend_classify.as_deref().filter(|_| highlighting) {
+            return Some((hlend, &self.hlend_checks));
+        }
+        Some((self.classify.as_deref()?, &self.checks))
+    }
+
+    /// Recognize exact, context-free ASCII punctuation after translation.
+    /// Escapes in Vim and Rust differ, so inspect the Rust pattern here.
+    pub fn punctuation(&self) -> Option<u8> {
+        if self.classify.is_none() || !self.checks.is_empty() || self.has_hlend {
+            return None;
+        }
+        let pat = self.main.strip_prefix("(?i)").unwrap_or(&self.main);
+        match pat.as_bytes() {
+            [b] if b.is_ascii_punctuation() && !regex::escape(pat).starts_with('\\') => Some(*b),
+            [b'\\', b] if b.is_ascii_punctuation() => Some(*b),
+            _ => None,
+        }
+    }
+}
+
 pub struct CompiledSet {
     pub open: CompiledWord,
     pub mids: Vec<CompiledWord>,
     pub close: CompiledWord,
+    pub punctuation: Option<(u8, u8)>,
+    pub(crate) pair_plan: OnceCell<Option<crate::engine::ScanPlan>>,
+    pub(crate) mid_plans: [OnceCell<Option<crate::engine::ScanPlan>>; 2],
 }
 
 impl CompiledSet {
@@ -77,13 +108,15 @@ impl CompiledSet {
 pub struct Union {
     /// Full fancy-regex union (exact extents): used for Current scans.
     pub re: Option<SharedRegex>,
+    /// Longest possible match in the union. None includes unbounded words.
+    pub max_bytes: Option<usize>,
     /// Lookaround-free DFA union (over-approximate positions; classify
     /// filters exactly): used for Next/Prev multi-line scans.
-    pub fast: Option<regex::Regex>,
+    pub fast: Option<Rc<regex::Regex>>,
     /// Fancy union of the words that could not be scan-translated.
     pub exotic: Option<SharedRegex>,
-    /// (set index, side, mid_id) alternatives in union order, for
-    /// diagnostics; classification re-tries patterns anyway.
+    /// Exact byte set when every alternative matches a single punctuation byte.
+    pub punctuation: Option<vimregex::FirstBytes>,
     pub empty: bool,
 }
 
@@ -102,7 +135,18 @@ pub struct Dispatch {
     pub all: Vec<WordRef>,
 }
 
+pub(crate) struct MidRule {
+    pub syntax: Option<SharedRegex>,
+    pub word: Option<SharedRegex>,
+    pub skip: Option<MidSkip>,
+}
+
 pub struct BufCompiled {
+    /// Lives exactly as long as the patterns used to classify its entries.
+    pub(crate) surround_memo: RefCell<SurroundMemo>,
+    pub(crate) has_syntax_constraints: bool,
+    pub(crate) mid_rules: Vec<MidRule>,
+    pub(crate) mid_default: Option<MidSkip>,
     pub lists: DelimLists,
     pub sets: Vec<CompiledSet>,
     pub unions: HashMap<SideQuery, Union>,
@@ -149,9 +193,7 @@ pub struct GOpts {
     pub ts_disabled: Vec<String>,
     pub ts_stopline: usize,
     /// Fall back to the classic engine for buffers with more than this many
-    /// lines (0 = no limit). Parsing a large file can exceed the parser's
-    /// timeout budget, and a timed-out parse is not cached, so every operation
-    /// would re-pay the full parse.
+    /// lines (0 = no limit). Avoid parsing oversized files on the first lookup.
     pub ts_max_lines: usize,
     pub ts_enable_quotes: bool,
     pub ts_include_match_words: bool,
@@ -218,215 +260,204 @@ impl Default for GOpts {
 // (a nested Lua table). Each field is optional and layered over the defaults
 // above; there is deliberately no `g:matchup_*` fallback.
 
-fn sub(d: &Dictionary, key: &str) -> Option<Dictionary> {
-    d.get(key)
-        .and_then(|v| Dictionary::from_object(v.clone()).ok())
-}
-
-fn obj_bool(o: &Object) -> Option<bool> {
-    if let Ok(i) = i64::try_from(o.clone()) {
-        return Some(i != 0);
+/// Accept the numeric flags used by Vim and real Lua booleans. mlua's
+/// ordinary bool conversion treats zero as true, as in Lua itself.
+pub(crate) fn as_flag(v: Value) -> Option<bool> {
+    match v {
+        Value::Boolean(b) => Some(b),
+        Value::Integer(i) => Some(i != 0),
+        Value::Number(n) => Some(n != 0.0),
+        _ => None,
     }
-    nvim_oxi::Boolean::from_object(o.clone()).ok()
 }
 
-fn obj_i64(o: &Object) -> Option<i64> {
-    i64::try_from(o.clone()).ok()
-}
-
-fn obj_f64(o: &Object) -> Option<f64> {
-    if let Ok(f) = f64::from_object(o.clone()) {
-        return Some(f);
-    }
-    i64::try_from(o.clone()).ok().map(|i| i as f64)
-}
-
-fn obj_str(o: &Object) -> Option<String> {
-    String::from_object(o.clone()).ok()
-}
-
-fn obj_strlist(o: &Object) -> Option<Vec<String>> {
-    Vec::<String>::from_object(o.clone()).ok()
+pub(crate) fn flag(d: &Table, key: &str) -> Option<bool> {
+    as_flag(d.raw_get(key).ok()?)
 }
 
 /// True when nvim is new enough for the treesitter default (upstream gates on
 /// 0.11.2). Evaluated once per setup() call.
 fn ts_default_enabled() -> bool {
-    crate::nvimrs::call_fn_as::<i64>("has", &Array::from_iter([Object::from("nvim-0.11.2")]))
-        .unwrap_or(0)
+    crate::nvimrs::call_fn_as::<i64>(
+        "has",
+        &Array::from_iter([crate::nvimrs::literal(c"nvim-0.11.2")]),
+    )
+    .unwrap_or(0)
         != 0
 }
 
 impl GOpts {
     /// Layer the `setup(opts)` table over `base` (normally `GOpts::default()`).
-    pub fn from_opts(base: &GOpts, opts: Option<&Dictionary>) -> GOpts {
-        let mut g = base.clone();
+    pub fn from_opts(opts: Option<&Table>) -> GOpts {
+        let mut g = GOpts {
+            ts_enabled: ts_default_enabled(),
+            ..GOpts::default()
+        };
         let opts = match opts {
             Some(o) => o,
             None => return g,
         };
 
-        if let Some(v) = opts.get("mappings").and_then(obj_bool) {
+        if let Some(v) = flag(opts, "mappings") {
             g.mappings_enabled = v;
         }
 
-        if let Some(v) = opts.get("max_lines").and_then(obj_i64) {
+        if let Ok(v) = opts.raw_get::<i64>("max_lines") {
             g.max_lines = v.max(0) as usize;
         }
 
-        if let Some(mp) = sub(opts, "matchpref") {
-            for (ft, v) in mp.iter() {
-                if let Ok(inner) = Dictionary::from_object(v.clone()) {
-                    let m = g.matchpref.entry(ft.to_string()).or_default();
-                    for (id, iv) in inner.iter() {
-                        if let Some(b) = obj_bool(iv) {
-                            m.insert(id.to_string(), b);
-                        }
+        if let Ok(mp) = opts.raw_get::<Table>("matchpref") {
+            for (ft, inner) in mp.pairs::<String, Table>().flatten() {
+                let m = g.matchpref.entry(ft).or_default();
+                for (id, v) in inner.pairs::<String, Value>().flatten() {
+                    if let Some(b) = as_flag(v) {
+                        m.insert(id, b);
                     }
                 }
             }
         }
 
-        if let Some(d) = sub(opts, "delim") {
-            if let Some(v) = d.get("noskips").and_then(obj_i64) {
+        if let Ok(d) = opts.raw_get::<Table>("delim") {
+            if let Ok(v) = d.raw_get::<i64>("noskips") {
                 g.delim_noskips = v;
             }
-            if let Some(v) = d.get("nomids").and_then(obj_bool) {
+            if let Some(v) = flag(&d, "nomids") {
                 g.delim_nomids = v;
             }
-            if let Some(v) = d.get("stopline").and_then(obj_i64) {
+            if let Ok(v) = d.raw_get::<i64>("stopline") {
                 g.delim_stopline = v.max(0) as usize;
             }
-            if let Some(v) = d.get("count_fail").and_then(obj_bool) {
+            if let Some(v) = flag(&d, "count_fail") {
                 g.delim_count_fail = v;
             }
-            if let Some(v) = d.get("count_max").and_then(obj_i64) {
+            if let Ok(v) = d.raw_get::<i64>("count_max") {
                 g.delim_count_max = v.max(0) as usize;
             }
         }
 
-        if let Some(d) = sub(opts, "matchparen") {
-            if let Some(v) = d.get("enable").and_then(obj_bool) {
+        if let Ok(d) = opts.raw_get::<Table>("matchparen") {
+            if let Some(v) = flag(&d, "enable") {
                 g.matchparen_enabled = v;
             }
-            if let Some(v) = d.get("stopline").and_then(obj_i64) {
+            if let Ok(v) = d.raw_get::<i64>("stopline") {
                 g.matchparen_stopline = v.max(0) as usize;
             }
-            if let Some(v) = d.get("timeout").and_then(obj_f64) {
+            if let Ok(v) = d.raw_get::<f64>("timeout") {
                 g.matchparen_timeout = v;
             }
-            if let Some(v) = d.get("insert_timeout").and_then(obj_f64) {
+            if let Ok(v) = d.raw_get::<f64>("insert_timeout") {
                 g.matchparen_insert_timeout = v;
             }
-            if let Some(v) = d.get("singleton").and_then(obj_bool) {
+            if let Some(v) = flag(&d, "singleton") {
                 g.matchparen_singleton = v;
             }
-            if let Some(v) = d.get("pumvisible").and_then(obj_bool) {
+            if let Some(v) = flag(&d, "pumvisible") {
                 g.matchparen_pumvisible = v as i64;
             }
-            if let Some(v) = d.get("nomode").and_then(obj_str) {
+            if let Ok(v) = d.raw_get::<String>("nomode") {
                 g.matchparen_nomode = v;
             }
-            if let Some(v) = d.get("hi_background").and_then(obj_bool) {
+            if let Some(v) = flag(&d, "hi_background") {
                 g.matchparen_hi_background = v;
             }
-            if let Some(v) = d.get("start_sign").and_then(obj_str) {
+            if let Ok(v) = d.raw_get::<String>("start_sign") {
                 g.matchparen_start_sign = v;
             }
-            if let Some(v) = d.get("end_sign").and_then(obj_str) {
+            if let Ok(v) = d.raw_get::<String>("end_sign") {
                 g.matchparen_end_sign = v;
             }
-            if let Some(v) = d.get("deferred").and_then(obj_bool) {
+            if let Some(v) = flag(&d, "deferred") {
                 g.matchparen_deferred = v;
             }
-            if let Some(v) = d.get("deferred_show_delay").and_then(obj_i64) {
+            if let Ok(v) = d.raw_get::<i64>("deferred_show_delay") {
                 g.matchparen_deferred_show_delay = v;
             }
-            if let Some(v) = d.get("deferred_hide_delay").and_then(obj_i64) {
+            if let Ok(v) = d.raw_get::<i64>("deferred_hide_delay") {
                 g.matchparen_deferred_hide_delay = v;
             }
-            if let Some(v) = d.get("deferred_fade_time").and_then(obj_i64) {
+            if let Ok(v) = d.raw_get::<i64>("deferred_fade_time") {
                 g.matchparen_deferred_fade_time = v;
             }
             // offscreen: `false` disables; a table sets method/scrolloff.
-            if let Some(ov) = d.get("offscreen") {
-                if obj_bool(ov) == Some(false) {
+            if let Ok(ov) = d.raw_get::<Value>("offscreen") {
+                if as_flag(ov.clone()) == Some(false) {
                     g.matchparen_offscreen_method = String::new();
                     g.matchparen_offscreen_scrolloff = 0;
-                } else if let Ok(od) = Dictionary::from_object(ov.clone()) {
+                } else if let Value::Table(od) = ov {
                     // A provided table replaces the default entirely; an
                     // absent `method` disables offscreen (as in vim-matchup).
                     g.matchparen_offscreen_method =
-                        od.get("method").and_then(obj_str).unwrap_or_default();
-                    if let Some(s) = od.get("scrolloff").and_then(obj_i64) {
+                        od.raw_get::<String>("method").ok().unwrap_or_default();
+                    if let Ok(s) = od.raw_get::<i64>("scrolloff") {
                         g.matchparen_offscreen_scrolloff = s;
                     }
                 }
             }
         }
 
-        if let Some(d) = sub(opts, "motion") {
-            if let Some(v) = d.get("enable").and_then(obj_bool) {
+        if let Ok(d) = opts.raw_get::<Table>("motion") {
+            if let Some(v) = flag(&d, "enable") {
                 g.motion_enabled = v;
             }
-            if let Some(v) = d.get("cursor_end").and_then(obj_bool) {
+            if let Some(v) = flag(&d, "cursor_end") {
                 g.motion_cursor_end = v;
             }
-            if let Some(v) = d.get("override_Npercent").and_then(obj_i64) {
+            if let Ok(v) = d.raw_get::<i64>("override_Npercent") {
                 g.motion_override_npercent = v;
             }
-            if let Some(v) = d.get("keepjumps").and_then(obj_bool) {
+            if let Some(v) = flag(&d, "keepjumps") {
                 g.motion_keepjumps = v;
             }
         }
 
-        if let Some(d) = sub(opts, "text_obj") {
-            if let Some(v) = d.get("enable").and_then(obj_bool) {
+        if let Ok(d) = opts.raw_get::<Table>("text_obj") {
+            if let Some(v) = flag(&d, "enable") {
                 g.text_obj_enabled = v;
             }
-            if let Some(v) = d.get("linewise_operators").and_then(obj_strlist) {
+            if let Ok(v) = d.raw_get::<Vec<String>>("linewise_operators") {
                 g.text_obj_linewise_operators = v;
             }
         }
 
         // treesitter: default `enable` follows has('nvim-0.11.2') even when the
         // group is omitted, so an explicit setup{} matches upstream behavior.
-        let ts_dflt = ts_default_enabled();
-        if let Some(d) = sub(opts, "treesitter") {
-            g.ts_enabled = d.get("enable").and_then(obj_bool).unwrap_or(ts_dflt);
-            if let Some(v) = d.get("disabled").and_then(obj_strlist) {
+        if let Ok(d) = opts.raw_get::<Table>("treesitter") {
+            g.ts_enabled = flag(&d, "enable").unwrap_or(g.ts_enabled);
+            if let Ok(v) = d.raw_get::<Vec<String>>("disabled") {
                 g.ts_disabled = v;
             }
-            if let Some(v) = d.get("stopline").and_then(obj_i64) {
+            if let Ok(v) = d.raw_get::<i64>("stopline") {
                 g.ts_stopline = v.max(0) as usize;
             }
-            if let Some(v) = d.get("max_lines").and_then(obj_i64) {
+            if let Ok(v) = d.raw_get::<i64>("max_lines") {
                 g.ts_max_lines = v.max(0) as usize;
             }
-            if let Some(v) = d.get("enable_quotes").and_then(obj_bool) {
+            if let Some(v) = flag(&d, "enable_quotes") {
                 g.ts_enable_quotes = v;
             }
-            if let Some(v) = d.get("include_match_words").and_then(obj_bool) {
+            if let Some(v) = flag(&d, "include_match_words") {
                 g.ts_include_match_words = v;
             }
-            if let Some(v) = d.get("disable_virtual_text").and_then(obj_bool) {
+            if let Some(v) = flag(&d, "disable_virtual_text") {
                 g.ts_disable_virtual_text = v;
             }
-        } else {
-            g.ts_enabled = ts_dflt;
         }
 
         g
     }
 }
 
-/// Port of matchup#perf: EMA timing and the cooperative timeout budget.
+/// Aggregate timings for :MatchupShowTimes. The timer itself is local to
+/// each invocation, so a reentrant expression cannot overwrite its start.
+#[derive(Default)]
 pub struct Perf {
-    starts: RefCell<HashMap<String, Instant>>,
-    pub times: RefCell<HashMap<String, TimeEntry>>,
-    timeout: Cell<f64>,
-    timeout_enabled: Cell<bool>,
-    timeout_pulse: Cell<Instant>,
+    pub times: RefCell<HashMap<(&'static str, &'static str), TimeEntry>>,
+}
+
+pub struct Timer<'a> {
+    perf: &'a Perf,
+    start: Instant,
+    context: &'static str,
 }
 
 #[derive(Clone, Debug)]
@@ -439,30 +470,20 @@ pub struct TimeEntry {
 const ALPHA: f64 = 2.0 / (10.0 + 1.0);
 
 impl Perf {
-    pub fn new() -> Perf {
-        Perf {
-            starts: RefCell::new(HashMap::new()),
-            times: RefCell::new(HashMap::new()),
-            timeout: Cell::new(0.0),
-            timeout_enabled: Cell::new(false),
-            timeout_pulse: Cell::new(Instant::now()),
+    pub fn tic(&self, context: &'static str) -> Timer<'_> {
+        Timer {
+            perf: self,
+            start: Instant::now(),
+            context,
         }
     }
+}
 
-    pub fn tic(&self, context: &str) {
-        self.starts
-            .borrow_mut()
-            .insert(context.to_string(), Instant::now());
-    }
-
-    pub fn toc(&self, context: &str, state: &str) {
-        let start = match self.starts.borrow().get(context) {
-            Some(t) => *t,
-            None => return,
-        };
-        let elapsed = start.elapsed().as_secs_f64();
-        let key = format!("{context}#{state}");
-        let mut times = self.times.borrow_mut();
+impl Timer<'_> {
+    pub fn toc(&self, state: &'static str) {
+        let elapsed = self.start.elapsed().as_secs_f64();
+        let key = (self.context, state);
+        let mut times = self.perf.times.borrow_mut();
         match times.get_mut(&key) {
             Some(e) => {
                 if elapsed > e.maximum {
@@ -483,74 +504,79 @@ impl Perf {
             }
         }
     }
-
-    pub fn timeout_start(&self, ms: f64) {
-        self.timeout.set(ms);
-        self.timeout_enabled.set(ms != 0.0);
-        self.timeout_pulse.set(Instant::now());
-    }
-
-    /// Returns true when the budget is exhausted (perf.vim:91).
-    pub fn timeout_check(&self) -> bool {
-        if !self.timeout_enabled.get() {
-            return false;
-        }
-        let pulse = self.timeout_pulse.get();
-        let elapsed = 1000.0 * pulse.elapsed().as_secs_f64();
-        self.timeout_pulse.set(Instant::now());
-        let t = self.timeout.get() - elapsed;
-        self.timeout.set(t);
-        t <= 0.0
-    }
-
-    pub fn clear_times(&self) {
-        self.times.borrow_mut().clear();
-    }
-}
-
-impl Default for Perf {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 // ---------------------------------------------------------------------------
 // Global state
 // ---------------------------------------------------------------------------
 
-/// Per-buffer filetype configuration derived by the native ftplugin
-/// (src/ftplugin.rs). This is the plugin's own config, held in Rust rather
-/// than in `b:` variables. `None` fields fall back to nvim-runtime/user input
-/// (base `b:match_words`, `b:match_skip`) still read from the buffer.
+/// Per-buffer filetype rules and the inputs they were derived from.
 #[derive(Default, Clone)]
 pub struct FtConfig {
     pub match_words: Option<String>,
     pub match_skip: Option<String>,
+    pub(crate) base_words: Option<String>,
+    pub(crate) base_skip: Option<String>,
     pub midmap: Option<Vec<(String, String)>>,
     pub nomatchpairs: bool,
     /// Per-buffer matchparen override (tex+vimtex disables it).
     pub matchparen_enabled: Option<bool>,
-    /// Per-buffer highlight timeout override (janet).
+    /// Per-buffer highlight timeout override (OCaml).
     pub matchparen_timeout: Option<i64>,
 }
 
+impl FtConfig {
+    /// A later buffer-local assignment takes precedence over FileType rules.
+    fn input<'a>(
+        buf: i32,
+        name: &str,
+        base: Option<&str>,
+        derived: Option<&'a str>,
+    ) -> Cow<'a, str> {
+        let current = crate::nvimrs::Scope::Buffer(buf).text(name);
+        if let Some(value) = derived {
+            if current.as_deref() == base {
+                return Cow::Borrowed(value);
+            }
+        }
+        match current {
+            Some(value) => Cow::Owned(value),
+            None => Cow::Borrowed(""),
+        }
+    }
+
+    pub(crate) fn words(&self, buf: i32) -> Cow<'_, str> {
+        Self::input(
+            buf,
+            "match_words",
+            self.base_words.as_deref(),
+            self.match_words.as_deref(),
+        )
+    }
+
+    pub(crate) fn skip(&self, buf: i32) -> Cow<'_, str> {
+        Self::input(
+            buf,
+            "match_skip",
+            self.base_skip.as_deref(),
+            self.match_skip.as_deref(),
+        )
+    }
+}
+
 pub struct State {
-    /// True while re-feeding keys for an operator-pending motion
-    /// (prevents recursion in the op() dance).
-    pub in_op: Cell<bool>,
-    /// Stashed v:operator during operator-pending motions.
-    pub op_operator: RefCell<String>,
-    pub bufs: RefCell<HashMap<i32, BufCompiled>>,
+    pub bufs: RefCell<HashMap<i32, Rc<BufCompiled>>>,
     pub regex_cache: RefCell<HashMap<String, SharedRegex>>,
     /// Cache for lookaround-free `regex`-crate scan patterns.
-    pub fast_cache: RefCell<HashMap<String, regex::Regex>>,
+    pub fast_cache: RefCell<HashMap<String, Rc<regex::Regex>>>,
     /// Translation cache: (pattern, word, ignorecase, captures, scan).
     pub trans_cache: RefCell<HashMap<TransKey, vimregex::Translated>>,
-    /// Cache for expression-valued b:match_words (loader.vim:123).
-    pub expr_cache: RefCell<HashMap<String, String>>,
-    /// get_surrounding memo: buf -> (changedtick, memo map).
-    pub surround_memo: RefCell<HashMap<i32, (u32, HashMap<MemoKey, Option<Delim>>)>>,
+    /// Protect evaluation of b:match_words against recursive plugin calls.
+    evaluating_words: RefCell<HashSet<i32>>,
+
     pub matchparen: RefCell<crate::matchparen::MatchParenState>,
+    pub(crate) keymaps: RefCell<crate::keymaps::Keymaps>,
+    pub(crate) runtime: OnceCell<crate::lua::Runtime>,
     pub perf: Perf,
     pub ts: RefCell<crate::treesitter::TsState>,
     /// Configuration supplied via `require('matchup_rs').setup{...}`. Shared via
@@ -558,18 +584,14 @@ pub struct State {
     pub gopts: RefCell<Rc<GOpts>>,
     /// Per-buffer filetype config derived by the native ftplugin (replaces
     /// the `b:match_*` / `b:matchup_*` buffer variables).
-    pub ft_config: RefCell<HashMap<i32, FtConfig>>,
+    pub ft_config: RefCell<HashMap<i32, Rc<FtConfig>>>,
     /// One-time vimscript activation guard (highlight groups, commands, ...).
     pub activated: Cell<bool>,
     /// Effective cursor position used while evaluating a raw `b:match_skip`
     /// expression at a candidate delimiter (replaces vimscript `s:eff_curpos`).
     pub eff_curpos: Cell<(i64, i64)>,
-    /// Offscreen-statusline scroll-refresh timer id (replaces `s:scroll_timer`).
-    pub scroll_timer: Cell<Option<i64>>,
-    /// Single-slot cache of the last fetched buffer-lines snapshot, keyed by
-    /// (bufnr, changedtick, window); see `engine::snapshot_for`. Lets repeated
-    /// ops on an unchanged buffer skip the whole-buffer fetch+copy.
-    pub snapshot: RefCell<Option<crate::engine::Snap>>,
+    /// Lazily fetched text for the current buffer revision.
+    pub snapshot: RefCell<Option<Rc<crate::lines::Lines>>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -581,40 +603,48 @@ pub struct TransKey {
     pub scan: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct SurroundMemo {
+    pub tick: u32,
+    pub synmaxcol: i64,
+    pub entries: HashMap<MemoKey, Option<Delim>>,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct MemoKey {
-    pub lnum: usize,
-    pub cnum: usize,
+pub(crate) struct MemoKey {
+    pub pos: crate::types::Pos,
     pub mode: char,
+    pub local: bool,
+    pub stopline: usize,
+    pub check_skip: Option<bool>,
 }
 
 impl State {
     pub fn new() -> State {
         State {
-            in_op: Cell::new(false),
-            op_operator: RefCell::new(String::new()),
             bufs: RefCell::new(HashMap::new()),
             regex_cache: RefCell::new(HashMap::new()),
             fast_cache: RefCell::new(HashMap::new()),
             trans_cache: RefCell::new(HashMap::new()),
-            expr_cache: RefCell::new(HashMap::new()),
-            surround_memo: RefCell::new(HashMap::new()),
+            evaluating_words: RefCell::default(),
             matchparen: RefCell::new(Default::default()),
-            perf: Perf::new(),
+            keymaps: RefCell::default(),
+            runtime: OnceCell::new(),
+            perf: Perf::default(),
             ts: RefCell::new(Default::default()),
             gopts: RefCell::new(Rc::new(GOpts::default())),
             ft_config: RefCell::new(HashMap::new()),
             activated: Cell::new(false),
             eff_curpos: Cell::new((1, 1)),
-            scroll_timer: Cell::new(None),
             snapshot: RefCell::new(None),
         }
     }
 
     pub fn reload(&self) {
         self.bufs.borrow_mut().clear();
-        self.expr_cache.borrow_mut().clear();
-        self.surround_memo.borrow_mut().clear();
+        self.regex_cache.borrow_mut().clear();
+        self.fast_cache.borrow_mut().clear();
+        self.trans_cache.borrow_mut().clear();
         *self.snapshot.borrow_mut() = None;
         crate::treesitter::invalidate(self, None);
     }
@@ -622,13 +652,12 @@ impl State {
     /// Drop all per-buffer caches (BufDelete/BufWipeout).
     pub fn drop_buf(&self, bufnr: i32) {
         self.bufs.borrow_mut().remove(&bufnr);
-        self.surround_memo.borrow_mut().remove(&bufnr);
         self.ft_config.borrow_mut().remove(&bufnr);
         let snap_is_this = self
             .snapshot
             .borrow()
             .as_ref()
-            .map(|s| s.bufnr == bufnr)
+            .map(|s| s.bufnr() == bufnr)
             .unwrap_or(false);
         if snap_is_this {
             *self.snapshot.borrow_mut() = None;
@@ -643,6 +672,8 @@ impl State {
     }
 
     pub fn set_gopts(&self, g: GOpts) {
+        self.bufs.borrow_mut().clear();
+        self.ft_config.borrow_mut().clear();
         *self.gopts.borrow_mut() = Rc::new(g);
     }
 
@@ -654,7 +685,7 @@ impl State {
     }
 
     /// The derived filetype config for `buf` (default when none was applied).
-    pub fn ft_config(&self, buf: i32) -> FtConfig {
+    pub fn ft_config(&self, buf: i32) -> Rc<FtConfig> {
         self.ft_config
             .borrow()
             .get(&buf)
@@ -663,7 +694,7 @@ impl State {
     }
 
     pub fn set_ft_config(&self, buf: i32, cfg: FtConfig) {
-        self.ft_config.borrow_mut().insert(buf, cfg);
+        self.ft_config.borrow_mut().insert(buf, Rc::new(cfg));
     }
 
     /// Per-buffer matchparen enable override (None = use the global toggle).
@@ -691,14 +722,6 @@ impl State {
         self.eff_curpos.set((lnum, cnum));
     }
 
-    pub fn scroll_timer(&self) -> Option<i64> {
-        self.scroll_timer.get()
-    }
-
-    pub fn set_scroll_timer(&self, tid: Option<i64>) {
-        self.scroll_timer.set(tid);
-    }
-
     pub fn is_activated(&self) -> bool {
         self.activated.get()
     }
@@ -717,13 +740,7 @@ impl State {
             // path; they use compile_word/compile_checked instead.
             return None;
         }
-        let mut cache = self.regex_cache.borrow_mut();
-        if let Some(re) = cache.get(&t.pattern) {
-            return Some(Rc::clone(re));
-        }
-        let re = Rc::new(Regex::new(&t.pattern).ok()?);
-        cache.insert(t.pattern.clone(), Rc::clone(&re));
-        Some(re)
+        self.compile_fancy(&t.pattern)
     }
 
     /// Translate with a cache keyed by pattern and options.
@@ -739,7 +756,7 @@ impl State {
             return Some(t.clone());
         }
         let t = translate(pattern, opts).ok()?;
-        self.trans_cache.borrow_mut().insert(key, t.clone());
+        cache_put(&self.trans_cache, key, t.clone());
         Some(t)
     }
 
@@ -752,64 +769,47 @@ impl State {
             }
         }
         let re = Rc::new(Regex::new(pattern).ok()?);
-        self.regex_cache
-            .borrow_mut()
-            .insert(pattern.to_string(), Rc::clone(&re));
+        cache_put(&self.regex_cache, pattern.to_owned(), Rc::clone(&re));
         Some(re)
     }
 
     /// Compile (and cache) a lookaround-free scan pattern for the DFA.
-    pub fn compile_fast(&self, pattern: &str) -> Option<regex::Regex> {
+    pub fn compile_fast(&self, pattern: &str) -> Option<Rc<regex::Regex>> {
         {
             let cache = self.fast_cache.borrow();
             if let Some(r) = cache.get(pattern) {
                 return Some(r.clone());
             }
         }
-        let r = regex::Regex::new(pattern).ok()?;
-        self.fast_cache
-            .borrow_mut()
-            .insert(pattern.to_string(), r.clone());
+        let r = Rc::new(regex::Regex::new(pattern).ok()?);
+        cache_put(&self.fast_cache, pattern.to_owned(), Rc::clone(&r));
         Some(r)
     }
 
     /// Compile a pattern that may carry prefix-check obligations.
     /// Returns (compiled main, checks, main pattern string).
-    pub fn compile_checked(
-        &self,
-        pattern: &str,
-        opts: &Opts,
-    ) -> Option<(SharedRegex, Vec<(SharedRegex, bool)>, String)> {
+    pub fn compile_checked(&self, pattern: &str, opts: &Opts) -> Option<CheckedPattern> {
         let t = self.translate_cached(pattern, opts)?;
-        let main = {
-            let mut cache = self.regex_cache.borrow_mut();
-            match cache.get(&t.pattern) {
-                Some(re) => Rc::clone(re),
-                None => {
-                    let re = Rc::new(Regex::new(&t.pattern).ok()?);
-                    cache.insert(t.pattern.clone(), Rc::clone(&re));
-                    re
-                }
-            }
-        };
-        let mut checks = Vec::new();
+        let main = self.compile_fancy(&t.pattern)?;
+        let mut checks = Vec::with_capacity(t.prefix_checks.len());
         for c in &t.prefix_checks {
-            let anchored = format!("(?:{})\\z", c.pattern);
-            let re = {
-                let mut cache = self.regex_cache.borrow_mut();
-                match cache.get(&anchored) {
-                    Some(re) => Rc::clone(re),
-                    None => {
-                        let re = Rc::new(Regex::new(&anchored).ok()?);
-                        cache.insert(anchored.clone(), Rc::clone(&re));
-                        re
-                    }
-                }
-            };
-            checks.push((re, c.neg));
+            let anchored = format!(r"(?:{})\z", c.pattern);
+            checks.push((self.compile_fancy(&anchored)?, c.neg));
         }
         Some((main, checks, t.pattern))
     }
+}
+
+/// Backreference substitution can generate a different regex for each tag
+/// in a document. Bound the global reuse caches. Active buffers retain their
+/// own Rc handles even after eviction.
+fn cache_put<K: Eq + Hash, V>(cache: &RefCell<HashMap<K, V>>, key: K, value: V) {
+    const CAPACITY: usize = 512;
+    let mut cache = cache.borrow_mut();
+    if cache.len() >= CAPACITY {
+        cache.clear();
+    }
+    cache.insert(key, value);
 }
 
 impl Default for State {
@@ -822,12 +822,8 @@ impl Default for State {
 // Buffer compilation
 // ---------------------------------------------------------------------------
 
-fn buf_var_string(buf: &Buffer, name: &str) -> String {
-    buf.get_var::<String>(name).unwrap_or_default()
-}
-
 fn buf_option(buf: &Buffer, name: &str) -> String {
-    crate::nvimrs::get_option_as::<String>(name, buf.handle(), 0).unwrap_or_default()
+    crate::nvimrs::option_string(name, buf.handle(), 0).unwrap_or_default()
 }
 
 /// Build the word character class from &iskeyword.
@@ -956,123 +952,97 @@ fn push_class_char(out: &mut String, c: u32) {
     }
 }
 
-fn hash_inputs(parts: &[&str]) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for p in parts {
-        p.hash(&mut h);
-        0u8.hash(&mut h);
+/// Expressions may depend on cursor position or buffer-local variables.
+fn eval_match_words(state: &State, buf: &Buffer, expr: &str) -> String {
+    let h = buf.handle();
+    if !state.evaluating_words.borrow_mut().insert(h) {
+        return String::new();
     }
-    h.finish()
+    let mut win = nvim_oxi::api::get_current_win();
+    let saved = win.get_cursor().ok();
+    let words = crate::nvimrs::eval_string(expr).unwrap_or_default();
+    if let Some(pos) = saved {
+        if win.get_cursor().ok() != Some(pos)
+            && win.get_buf().is_ok_and(|current| current.handle() == h)
+        {
+            let _ = win.set_cursor(pos.0, pos.1);
+        }
+    }
+    state.evaluating_words.borrow_mut().remove(&h);
+    words
 }
 
-/// Ensure the buffer's compiled state is current; returns the buffer
-/// handle. Port of matchup#loader#init_buffer/refresh_match_words.
 /// How the treesitter engine modifies the classic match_words load
 /// (loader.vim:24-33): None = TS inactive, NoWords = drop match_words,
 /// Filter = keep only punctuation-only sets.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TsWords {
     None,
     NoWords,
     Filter,
 }
 
-pub fn ensure_buf(state: &State, buf: &Buffer, ts_words: TsWords) -> i32 {
+/// Share the compiled patterns without holding the map borrow across
+/// calls to Neovim or user expressions (which may re-enter this plugin).
+pub(crate) fn ensure_buf(ctx: &crate::engine::Ctx, ts_words: TsWords) -> Rc<BufCompiled> {
+    let (state, buf) = (ctx.state, &ctx.buf);
     let h = buf.handle();
 
-    // Plugin config lives in Rust (State.ft_config); base b:match_words /
-    // b:match_skip set by nvim's runtime ftplugins or the user are the input
-    // fallback when the native ftplugin did not derive a value.
     let ftc = state.ft_config(h);
-    let match_words_raw = ftc
-        .match_words
-        .clone()
-        .unwrap_or_else(|| buf_var_string(buf, "match_words"));
-    let mut match_words = if !match_words_raw.is_empty() && !match_words_raw.contains(':') {
-        // expression-valued: evaluate and use the global cache.
-        // SECURITY NOTE: this mirrors vim-matchup's own behavior
-        // (`execute 'let l:match_words =' b:match_words`, loader.vim:97).
-        // b:match_words is buffer-local config set by ftplugins; anyone
-        // able to set it can already execute arbitrary vimscript.
-        if let Some(cached) = state.expr_cache.borrow().get(&match_words_raw) {
-            cached.clone()
-        } else {
-            let v: String = crate::nvimrs::eval_as(&match_words_raw).unwrap_or_default();
-            state
-                .expr_cache
-                .borrow_mut()
-                .insert(match_words_raw.clone(), v.clone());
-            v
-        }
+    let mut match_words = if ts_words == TsWords::NoWords {
+        Cow::Borrowed("")
     } else {
-        match_words_raw
+        ftc.words(h)
     };
-    match ts_words {
-        TsWords::NoWords => match_words = String::new(),
-        TsWords::Filter => {
-            let sets = crate::vimregex::split_not_bslash(&match_words, ',');
-            let kept: Vec<String> = sets
-                .into_iter()
-                .filter(|s| {
-                    (3..=18).contains(&s.chars().count())
-                        && s.bytes().all(|c| !c.is_ascii_alphabetic())
-                })
-                .collect();
-            match_words = kept.join(",");
-        }
-        TsWords::None => {}
+    if !match_words.is_empty() && !match_words.contains(':') {
+        // User ftplugins may provide a Vimscript expression (loader.vim:97).
+        match_words = Cow::Owned(eval_match_words(state, buf, &match_words));
+        ctx.revalidate();
     }
-
     let matchpairs = buf_option(buf, "matchpairs");
     let iskeyword = buf_option(buf, "iskeyword");
-    let nomps = ftc.nomatchpairs;
-    let ignorecase = buf.get_var::<i64>("match_ignorecase").unwrap_or(0) != 0;
-    let match_skip = ftc
-        .match_skip
-        .clone()
-        .unwrap_or_else(|| buf_var_string(buf, "match_skip"));
-    let midmap = ftc.midmap.clone();
-
-    let midmap_key: String = midmap
-        .as_ref()
-        .map(|m| {
-            m.iter()
-                .map(|(a, b)| format!("{a}\u{1}{b}"))
-                .collect::<Vec<_>>()
-                .join("\u{2}")
-        })
-        .unwrap_or_default();
-    let ts_mode = match ts_words {
-        TsWords::None => "0",
-        TsWords::NoWords => "1",
-        TsWords::Filter => "2",
-    };
-    let hash = hash_inputs(&[
+    let ignorecase = crate::nvimrs::Scope::Buffer(h)
+        .number("match_ignorecase")
+        .is_some_and(|v| v != 0);
+    let match_skip = ftc.skip(h);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (
         &match_words,
         &matchpairs,
         &iskeyword,
         &match_skip,
-        &midmap_key,
-        if nomps { "1" } else { "0" },
-        if ignorecase { "1" } else { "0" },
-        ts_mode,
-    ]);
+        &ftc.midmap,
+        ftc.nomatchpairs,
+        ignorecase,
+        ts_words,
+    )
+        .hash(&mut hasher);
+    let hash = hasher.finish();
 
     {
         let bufs = state.bufs.borrow();
         if let Some(bc) = bufs.get(&h) {
             if bc.src_hash == hash {
-                return h;
+                return Rc::clone(bc);
             }
         }
     }
 
+    if ts_words == TsWords::Filter {
+        let kept: Vec<_> = vimregex::split_not_bslash(&match_words, ',')
+            .into_iter()
+            .filter(|s| {
+                (3..=18).contains(&s.chars().count()) && s.bytes().all(|c| !c.is_ascii_alphabetic())
+            })
+            .collect();
+        match_words = Cow::Owned(kept.join(","));
+    }
     let word = word_class(&iskeyword);
     let lists = init_delim_lists(&ParseInput {
         match_words: &match_words,
         matchpairs: &matchpairs,
-        nomatchpairs: nomps,
-        midmap: midmap.clone(),
+        nomatchpairs: ftc.nomatchpairs,
+        midmap: ftc.midmap.clone(),
     });
 
     let opts_scan = Opts {
@@ -1099,7 +1069,6 @@ pub fn ensure_buf(state: &State, buf: &Buffer, ts_words: TsWords) -> i32 {
                 &opts_class,
                 extra_idx,
                 &set.regextwo,
-                n_extra,
             )
         };
         let open = mk(&set.regextwo.open, 0);
@@ -1111,7 +1080,18 @@ pub fn ensure_buf(state: &State, buf: &Buffer, ts_words: TsWords) -> i32 {
             .map(|(k, w)| mk(w, k + 1))
             .collect();
         let close = mk(&set.regextwo.close, n_extra.saturating_sub(1));
-        sets.push(CompiledSet { open, mids, close });
+        let punctuation = open
+            .punctuation()
+            .zip(close.punctuation())
+            .filter(|(a, b)| a != b && mids.is_empty() && set.regextwo.need_grp.is_empty());
+        sets.push(CompiledSet {
+            open,
+            mids,
+            close,
+            punctuation,
+            pair_plan: OnceCell::new(),
+            mid_plans: Default::default(),
+        });
     }
 
     // union scan regexes per side query
@@ -1120,8 +1100,9 @@ pub fn ensure_buf(state: &State, buf: &Buffer, ts_words: TsWords) -> i32 {
         let mut parts: Vec<&str> = Vec::new();
         let mut fast_parts: Vec<&str> = Vec::new();
         let mut exotic_parts: Vec<&str> = Vec::new();
-        for si in 0..sets.len() {
-            let cset = &sets[si];
+        let mut punctuation = Some(vimregex::FirstBytes::empty());
+        let mut max_bytes = Some(0);
+        for cset in &sets {
             for &side in q.sides() {
                 let n_words = if side == Side::Mid {
                     cset.mids.len()
@@ -1135,6 +1116,14 @@ pub fn ensure_buf(state: &State, buf: &Buffer, ts_words: TsWords) -> i32 {
                     };
                     if cw.scan.is_none() || cw.main.is_empty() {
                         continue;
+                    }
+                    max_bytes = max_bytes.zip(cw.max_bytes).map(|(a, b)| a.max(b));
+                    if let Some(bytes) = &mut punctuation {
+                        if let Some(b) = cw.punctuation() {
+                            bytes.insert(b);
+                        } else {
+                            punctuation = None;
+                        }
                     }
                     parts.push(&cw.main);
                     match cw.fast_main.as_deref() {
@@ -1150,45 +1139,51 @@ pub fn ensure_buf(state: &State, buf: &Buffer, ts_words: TsWords) -> i32 {
                 .collect::<Vec<_>>()
                 .join("|")
         };
-        let fancy_union = |combined: String| -> Option<SharedRegex> {
-            let mut cache = state.regex_cache.borrow_mut();
-            match cache.get(&combined) {
-                Some(re) => Some(Rc::clone(re)),
-                None => Regex::new(&combined).ok().map(|re| {
-                    let re = Rc::new(re);
-                    cache.insert(combined.clone(), Rc::clone(&re));
-                    re
-                }),
-            }
-        };
         let re = if parts.is_empty() {
             None
         } else {
-            fancy_union(join(&parts))
+            state.compile_fancy(&join(&parts))
         };
         let fast = if fast_parts.is_empty() {
             None
         } else {
-            regex::Regex::new(&join(&fast_parts)).ok()
+            state.compile_fast(&join(&fast_parts))
         };
-        let exotic = if exotic_parts.is_empty() {
+        let exotic = if fast.is_none() && !fast_parts.is_empty() {
+            // A union may exceed the DFA size limit even if its parts compile.
+            re.clone()
+        } else if exotic_parts.is_empty() {
             None
         } else {
-            fancy_union(join(&exotic_parts))
+            state.compile_fancy(&join(&exotic_parts))
         };
         let empty = re.is_none() && fast.is_none() && exotic.is_none();
         unions.insert(
             q,
             Union {
                 re,
+                max_bytes,
                 fast,
                 exotic,
+                punctuation,
                 empty,
             },
         );
     }
 
     let skip = compile_skip(&match_skip, &word);
+    let mut mid_rules = Vec::new();
+    let mut mid_default = None;
+    if let Some(mm) = &lists.midmap {
+        for (syntax, pat) in &mm.elements {
+            mid_rules.push(MidRule {
+                syntax: state.compile(syntax, &opts_scan),
+                word: state.compile(pat, &opts_scan),
+                skip: MidSkip::compile_skip1(syntax, pat, &word),
+            });
+        }
+        mid_default = MidSkip::compile_skip2(&mm.strike, &word);
+    }
 
     // classify candidate dispatch: words that can match at a position,
     // indexed by the position's first byte, in classify order
@@ -1196,8 +1191,7 @@ pub fn ensure_buf(state: &State, buf: &Buffer, ts_words: TsWords) -> i32 {
     for q in SideQuery::ALL {
         let mut by_byte: Vec<Vec<WordRef>> = vec![Vec::new(); 256];
         let mut all: Vec<WordRef> = Vec::new();
-        for si in 0..sets.len() {
-            let cset = &sets[si];
+        for (si, cset) in sets.iter().enumerate() {
             for &side in q.sides() {
                 let n_words = if side == Side::Mid {
                     cset.mids.len()
@@ -1225,9 +1219,9 @@ pub fn ensure_buf(state: &State, buf: &Buffer, ts_words: TsWords) -> i32 {
                             }
                         }
                         Some(fb) => {
-                            for b in 0..=255usize {
+                            for (b, entries) in by_byte.iter_mut().enumerate() {
                                 if fb.contains(b as u8) {
-                                    by_byte[b].push(wref);
+                                    entries.push(wref);
                                 }
                             }
                         }
@@ -1238,20 +1232,26 @@ pub fn ensure_buf(state: &State, buf: &Buffer, ts_words: TsWords) -> i32 {
         dispatch.insert(q, Dispatch { by_byte, all });
     }
 
-    state.bufs.borrow_mut().insert(
-        h,
-        BufCompiled {
-            lists,
-            sets,
-            unions,
-            dispatch,
-            word,
-            ignorecase,
-            skip,
-            src_hash: hash,
-        },
-    );
-    h
+    let compiled = Rc::new(BufCompiled {
+        surround_memo: RefCell::default(),
+        has_syntax_constraints: sets.iter().any(|s| {
+            s.open.syntax.is_some()
+                || s.close.syntax.is_some()
+                || s.mids.iter().any(|word| word.syntax.is_some())
+        }),
+        mid_rules,
+        mid_default,
+        lists,
+        sets,
+        unions,
+        dispatch,
+        word,
+        ignorecase,
+        skip,
+        src_hash: hash,
+    });
+    state.bufs.borrow_mut().insert(h, Rc::clone(&compiled));
+    compiled
 }
 
 fn compile_word(
@@ -1261,18 +1261,19 @@ fn compile_word(
     opts_class: &Opts,
     extra_idx: usize,
     two: &RegexTwo,
-    _n_extra: usize,
 ) -> CompiledWord {
     if vim.is_empty() {
         return CompiledWord {
             vim: String::new(),
             main: String::new(),
+            max_bytes: None,
             scan: None,
             classify: None,
             checks: vec![],
             hlend_classify: None,
             hlend_checks: vec![],
             has_hlend: false,
+            syntax: None,
             first: None,
             fast_main: None,
             lit_prefix: None,
@@ -1280,20 +1281,15 @@ fn compile_word(
             hlend_req_lits: vec![],
         };
     }
-    let scan_t = translate(vim, opts_scan).ok();
-    let main = scan_t
-        .as_ref()
-        .map(|t| t.pattern.clone())
+    let (main, max_bytes) = state
+        .translate_cached(vim, opts_scan)
+        .map(|t| (t.pattern, t.max_bytes))
         .unwrap_or_default();
-    let scan = scan_t.as_ref().and_then(|t| {
-        let mut cache = state.regex_cache.borrow_mut();
-        if let Some(re) = cache.get(&t.pattern) {
-            return Some(Rc::clone(re));
-        }
-        let re = Rc::new(Regex::new(&t.pattern).ok()?);
-        cache.insert(t.pattern.clone(), Rc::clone(&re));
-        Some(re)
-    });
+    let scan = if main.is_empty() {
+        None
+    } else {
+        state.compile_fancy(&main)
+    };
     let class_c = state.compile_checked(vim, opts_class);
     let (classify, checks) = match class_c {
         Some((re, checks, _)) => (Some(re), checks),
@@ -1305,17 +1301,17 @@ fn compile_word(
     let fast_main = {
         let mut o = opts_scan.clone();
         o.scan = true;
-        translate(vim, &o)
-            .ok()
+        state
+            .translate_cached(vim, &o)
             .map(|t| t.pattern)
-            .filter(|p| regex::Regex::new(p).is_ok())
+            .filter(|p| state.compile_fast(p).is_some())
     };
 
-    let has_hlend = two
-        .extra_list
-        .get(extra_idx)
-        .map(|e| e.contains_key("hlend"))
-        .unwrap_or(false);
+    let extra = two.extra_list.get(extra_idx);
+    let has_hlend = extra.is_some_and(|e| e.contains_key("hlend"));
+    let syntax = extra
+        .and_then(|e| e.get("syn"))
+        .map(|arg| SyntaxConstraint::new(arg, &opts_class.word));
     let (hlend_classify, hlend_checks, hlend_req_lits) = if has_hlend {
         let p = process_hlend(vim, -1);
         match state.compile_checked(&p, opts_class) {
@@ -1329,12 +1325,14 @@ fn compile_word(
     CompiledWord {
         vim: vim.to_string(),
         main,
+        max_bytes,
         scan,
         classify,
         checks,
         hlend_classify,
         hlend_checks,
         has_hlend,
+        syntax,
         first,
         fast_main,
         lit_prefix,
@@ -1346,6 +1344,9 @@ fn compile_word(
 /// Leading literal of a regex fragment, if any (stops at the first
 /// metacharacter; escaped punctuation counts as that literal character).
 fn leading_literal(pat: &str) -> Option<String> {
+    if pat.contains('|') {
+        return None;
+    }
     let mut lit = String::new();
     let mut it = pat.chars();
     while let Some(c) = it.next() {
@@ -1354,11 +1355,16 @@ fn leading_literal(pat: &str) -> Option<String> {
                 if let Some(e) = it.next() {
                     if e.is_ascii_punctuation() {
                         lit.push(e);
+                        continue;
                     }
                 }
                 break;
             }
-            '(' | ')' | '[' | ']' | '{' | '}' | '?' | '*' | '+' | '|' | '^' | '$' | '.' => break,
+            '{' | '?' | '*' => {
+                lit.pop();
+                break;
+            }
+            '(' | ')' | '[' | ']' | '}' | '+' | '^' | '$' | '.' => break,
             _ => lit.push(c),
         }
     }

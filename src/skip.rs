@@ -25,9 +25,8 @@ pub enum SkipKind {
     },
     /// `r:re` / `R:re`: line prefix up to position (un)matched.
     Prefix { re: Regex, invert: bool },
-    /// Raw vimscript expression, evaluated through the
-    /// `matchup#rs#skip_eval` shim (handles effline/effcol rewriting).
-    Raw { expr: String },
+    /// Arbitrary user expression prepared once per pattern configuration.
+    Raw { expr: SkipExpr },
 }
 
 /// Compile b:match_skip into an evaluator.
@@ -66,62 +65,154 @@ pub fn compile_skip(match_skip: &str, word: &str) -> SkipKind {
         let quoted = rest.replace('\'', "''");
         let expr = if syntax {
             format!(
-                "synIDattr(synID(matchup#rs#effline('.'),matchup#rs#effcol('.'),1),'name') {}? '{}'",
+                "synIDattr(synID(line('.'),col('.'),1),'name') {}? '{}'",
                 if invert { "!~" } else { "=~" },
                 quoted
             )
         } else {
             format!(
-                "strpart(matchup#rs#geteffline('.'),0,matchup#rs#effcol('.')) {}? '{}'",
+                "strpart(getline('.'),0,col('.')) {}? '{}'",
                 if invert { "!~" } else { "=~" },
                 quoted
             )
         };
-        return SkipKind::Raw { expr };
+        return SkipKind::Raw {
+            expr: SkipExpr::new(&expr),
+        };
     }
 
     // Generic vimscript expression: rewrite cursor-relative functions to
     // their effective-position variants (loader.vim:719-725).
     SkipKind::Raw {
-        expr: rewrite_eff(match_skip),
+        expr: SkipExpr::new(match_skip),
     }
 }
 
-/// Single-pass rewrite of `col(`, `line(`, `getline(` to their
-/// effective-position shim variants, respecting word boundaries
-/// (port of the substitute loop in loader.vim:719-725).
-fn rewrite_eff(expr: &str) -> String {
-    let b: Vec<char> = expr.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    let pats: [(&str, &str); 3] = [
-        ("getline(", "matchup#rs#geteffline("),
-        ("line(", "matchup#rs#effline("),
-        ("col(", "matchup#rs#effcol("),
-    ];
-    while i < b.len() {
-        let mut matched = false;
-        for (pat, repl) in pats {
-            let pc: Vec<char> = pat.chars().collect();
-            if b[i..].starts_with(&pc) {
-                let prev_ok = i == 0 || {
-                    let c = b[i - 1];
-                    !(c.is_alphanumeric() || c == '_' || c == '#')
-                };
-                if prev_ok {
-                    out.push_str(repl);
-                    i += pc.len();
-                    matched = true;
-                    break;
+/// Prepare cursor-relative expressions once. Recorded offsets are byte
+/// boundaries in the template, so rendering only inserts decimal coordinates.
+/// Vim retains responsibility for evaluating the user's expression.
+#[derive(Clone)]
+pub struct SkipExpr {
+    text: String,
+    positions: Vec<(usize, Coordinate)>,
+    active: std::cell::Cell<bool>,
+}
+
+#[derive(Clone, Copy)]
+enum Coordinate {
+    Line,
+    Column,
+}
+
+impl SkipExpr {
+    fn new(expr: &str) -> Self {
+        // Consume quoted strings before looking for calls. In particular a
+        // pattern containing "col(" or "line(" is data, not a function call.
+        static CALLS: Lazy<regex::Regex> = Lazy::new(|| {
+            regex::Regex::new(r#"(?s)'(?:''|[^'])*'|"(?:\\.|[^"\\])*"|\b(getline|line|col)\(\s*(?:('\.'|"\.")\s*\))?"#).unwrap()
+        });
+        let mut text = String::from("(");
+        let mut positions = Vec::new();
+        let mut start = 0;
+        for caps in CALLS.captures_iter(expr) {
+            let Some(name) = caps.get(1) else { continue };
+            let call = caps.get(0).unwrap();
+            if expr[..call.start()].ends_with(['#', ':', '.']) {
+                continue;
+            }
+            text.push_str(&expr[start..call.start()]);
+            start = call.end();
+            if caps.get(2).is_some() {
+                match name.as_str() {
+                    "getline" => {
+                        text.push_str("getline(");
+                        positions.push((text.len(), Coordinate::Line));
+                        text.push(')');
+                    }
+                    "line" => positions.push((text.len(), Coordinate::Line)),
+                    _ => positions.push((text.len(), Coordinate::Column)),
                 }
+            } else if expr[start..].starts_with(['\'', '"']) {
+                // Literal marks and buffer boundaries already work in Vim.
+                text.push_str(call.as_str());
+            } else {
+                // An argument such as b:pos may itself evaluate to '.'.
+                // Resolve it exactly once and dispatch the call in Rust.
+                text.push_str("v:lua.require'matchup_rs'.effective('");
+                text.push_str(name.as_str());
+                text.push_str("',");
             }
         }
-        if !matched {
-            out.push(b[i]);
-            i += 1;
+        text.push_str(&expr[start..]);
+        text.push_str(") ? 1 : 0");
+        Self {
+            text,
+            positions,
+            active: std::cell::Cell::new(false),
         }
     }
-    out
+
+    fn render(&self, lnum: usize, cnum: usize) -> std::borrow::Cow<'_, str> {
+        use std::fmt::Write;
+        if self.positions.is_empty() {
+            return self.text.as_str().into();
+        }
+        let mut out = String::with_capacity(self.text.len() + self.positions.len() * 8);
+        let mut start = 0;
+        for &(offset, coord) in &self.positions {
+            out.push_str(&self.text[start..offset]);
+            let n = match coord {
+                Coordinate::Line => lnum,
+                Coordinate::Column => cnum,
+            };
+            let _ = write!(out, "{n}");
+            start = offset;
+        }
+        out.push_str(&self.text[start..]);
+        out.into()
+    }
+
+    fn eval(&self, state: &crate::state::State, lnum: usize, cnum: usize) -> bool {
+        // A user predicate can re-enter a lookup in this very buffer.
+        if self.active.replace(true) {
+            return false;
+        }
+        let previous = state.eff_pos();
+        state.set_eff_pos(lnum as i64, cnum as i64);
+        let result = crate::nvimrs::eval_as::<i64>(&self.render(lnum, cnum)).unwrap_or(0);
+        state.set_eff_pos(previous.0, previous.1);
+        self.active.set(false);
+        result != 0
+    }
+}
+
+/// Resolve nonliteral arguments to line(), col() and getline(). Preserve
+/// marks, ranges and numeric arguments using the original builtins.
+pub(crate) fn effective(
+    state: &crate::state::State,
+    name: &str,
+    mut arg: mlua::Value,
+    end: Option<mlua::Value>,
+) -> mlua::Result<mlua::Value> {
+    use mlua::{ObjectLike, Value};
+    if !matches!(name, "line" | "col" | "getline") {
+        return Ok(Value::Nil);
+    }
+    if matches!(&arg, Value::String(s) if s.as_bytes().as_ref() == b".") {
+        let (line, col) = state.eff_pos();
+        match name {
+            "line" => return Ok(Value::Integer(line)),
+            "col" => return Ok(Value::Integer(col)),
+            _ => arg = Value::Integer(line),
+        }
+    }
+    let Some(rt) = state.runtime.get() else {
+        return Ok(Value::Nil);
+    };
+    match end {
+        Some(end) => rt.funcs.call_function(name, (arg, end)),
+        None => rt.funcs.call_function(name, arg),
+    }
 }
 
 /// Syntax group name at position. `translate_id` corresponds to vim's
@@ -136,9 +227,12 @@ pub fn syn_name(lnum: usize, cnum: usize, translate_id: bool) -> String {
         ]),
     )
     .unwrap_or(0);
-    crate::nvimrs::call_fn_as(
+    if id == 0 {
+        return String::new();
+    }
+    crate::nvimrs::call_string(
         "synIDattr",
-        &Array::from_iter([Object::from(id), Object::from("name")]),
+        &Array::from_iter([Object::from(id), crate::nvimrs::literal(c"name")]),
     )
     .unwrap_or_default()
 }
@@ -157,7 +251,7 @@ pub fn skip_at(
     match kind {
         SkipKind::Default => {
             if !syntax_on {
-                return RE_COMMENT_STRING.is_match("").unwrap_or(false);
+                return false;
             }
             let name = syn_name(lnum, cnum, true);
             RE_COMMENT_STRING.is_match(&name).unwrap_or(false)
@@ -176,20 +270,7 @@ pub fn skip_at(
             }
             re.is_match(&line[..end]).unwrap_or(false) != *invert
         }
-        SkipKind::Raw { expr } => {
-            // The shim evaluates the raw b:match_skip expression (arbitrary
-            // vimscript, as upstream does with `execute 'return'`). The
-            // effective position lives in Rust (State.eff_curpos); the shim's
-            // effline/effcol read it back so line('.')/col('.') resolve at the
-            // candidate delimiter rather than the real cursor.
-            state.set_eff_pos(lnum as i64, cnum as i64);
-            let r: i64 = crate::nvimrs::call_fn_as(
-                "matchup#rs#skip_eval",
-                &Array::from_iter([Object::from(expr.as_str())]),
-            )
-            .unwrap_or(0);
-            r != 0
-        }
+        SkipKind::Raw { expr } => expr.eval(state, lnum, cnum),
     }
 }
 
@@ -275,55 +356,55 @@ impl MidSkip {
     }
 }
 
-/// matchup#util#in_synstack (util.vim:49): true when any syntax stack
-/// entry name matches `^pat$`.
-pub fn in_synstack(pat: &str, lnum: usize, cnum: usize, word: &str) -> bool {
-    let (pat, invert) = if let Some(rest) = pat.strip_prefix('!') {
-        (rest, true)
-    } else {
-        (pat, false)
-    };
-    let re = translate(
-        &format!(r"^(?:{})$", pat),
-        &Opts {
-            word: word.to_string(),
+/// Syntax stack constraint from a `\g{syn;pattern;offset}` annotation.
+pub(crate) struct SyntaxConstraint {
+    re: Option<Regex>,
+    invert: bool,
+    offset: isize,
+}
+
+impl SyntaxConstraint {
+    pub(crate) fn new(arg: &str, word: &str) -> Self {
+        let (pat, offset) = arg.split_once(';').unwrap_or((arg, "0"));
+        let invert = pat.starts_with('!');
+        let pat = pat.strip_prefix('!').unwrap_or(pat);
+        let opts = Opts {
+            word: word.to_owned(),
             ignorecase: false,
             captures: false,
             scan: false,
-        },
-    )
-    .ok()
-    .and_then(|t| {
-        if t.prefix_checks.is_empty() {
-            Regex::new(&t.pattern).ok()
-        } else {
-            None
-        }
-    });
-    let stack: Array = crate::nvimrs::call_fn_as(
-        "synstack",
-        &Array::from_iter([Object::from(lnum as i64), Object::from(cnum as i64)]),
-    )
-    .unwrap_or_else(Array::new);
-    let mut names: Vec<String> = Vec::new();
-    for o in stack {
-        if let Ok(id) = i64::try_from(o) {
-            if let Some(n) = crate::nvimrs::call_fn_as::<String>(
-                "synIDattr",
-                &Array::from_iter([Object::from(id), Object::from("name")]),
-            ) {
-                names.push(n);
-            }
+        };
+        // Translate Vim syntax before wrapping in a Rust non-capturing group.
+        let re = translate(pat, &opts)
+            .ok()
+            .filter(|t| t.prefix_checks.is_empty())
+            .and_then(|t| Regex::new(&format!("^(?:{})$", t.pattern)).ok());
+        Self {
+            re,
+            invert,
+            offset: offset.parse().unwrap_or(0),
         }
     }
-    let found = match &re {
-        Some(re) => names.iter().any(|n| re.is_match(n).unwrap_or(false)),
-        None => false,
-    };
-    if invert {
-        !found
-    } else {
-        found
+
+    pub(crate) fn accepts(&self, lnum: usize, cnum: usize) -> bool {
+        let Some(re) = &self.re else {
+            return self.invert;
+        };
+        let col = cnum.saturating_add_signed(self.offset);
+        let stack: Array = crate::nvimrs::call_fn_as(
+            "synstack",
+            &Array::from_iter([Object::from(lnum as i64), Object::from(col as i64)]),
+        )
+        .unwrap_or_default();
+        let found = stack
+            .into_iter()
+            .filter_map(|id| i64::try_from(id).ok())
+            .any(|id| {
+                let args = Array::from_iter([Object::from(id), crate::nvimrs::literal(c"name")]);
+                crate::nvimrs::call_string("synIDattr", &args)
+                    .is_some_and(|name| re.is_match(&name).unwrap_or(false))
+            });
+        found != self.invert
     }
 }
 
@@ -348,13 +429,24 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_eff_functions() {
-        let e = rewrite_eff(r"getline('.') =~ '^#' && col('.') > 2");
+    fn skip_expression_resolves_candidate_positions() {
+        let expr = SkipExpr::new(r#"getline('.') =~ '^#' && col( "." ) > 2 && line('.') == 12"#);
         assert_eq!(
-            e,
-            r"matchup#rs#geteffline('.') =~ '^#' && matchup#rs#effcol('.') > 2"
+            expr.render(12, 41),
+            "(getline(12) =~ '^#' && 41 > 2 && 12 == 12) ? 1 : 0"
         );
-        let e2 = rewrite_eff(r"line('.') + Myline(x)");
-        assert_eq!(e2, r"matchup#rs#effline('.') + Myline(x)");
+        assert_eq!(
+            expr.render(2, 1),
+            "(getline(2) =~ '^#' && 1 > 2 && 2 == 12) ? 1 : 0"
+        );
+    }
+
+    #[test]
+    fn skip_expression_preserves_quotes_namespaces_and_marks() {
+        let expr = r#"Myline(x) + line('$') + api#col('.') + "col('.')" + 'line(''.'')'"#;
+        assert_eq!(
+            SkipExpr::new(expr).render(12, 41),
+            format!("({expr}) ? 1 : 0")
+        );
     }
 }

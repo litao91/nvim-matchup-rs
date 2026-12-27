@@ -9,7 +9,7 @@ use crate::words::{Grp, Side, WordId};
 pub const MID_SENTINEL: WordId = usize::MAX;
 
 /// 1-based line number, 1-based byte column (vim conventions).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Pos {
     pub lnum: usize,
     pub cnum: usize,
@@ -20,24 +20,19 @@ impl Pos {
         Pos { lnum, cnum }
     }
 
-    /// Port of matchup#pos#val (pos.vim:42).
-    pub fn val(&self) -> i64 {
-        100000 * self.lnum as i64 + self.cnum.min(90000) as i64
-    }
-
     pub fn smaller(&self, other: &Pos) -> bool {
-        self.val() < other.val()
+        self < other
     }
 
     pub fn larger(&self, other: &Pos) -> bool {
-        self.val() > other.val()
+        self > other
     }
 }
 
 /// Port of matchup#pos#next (pos.vim:64): next character position,
 /// wrapping to the next line past end-of-line.
 pub fn pos_next(line: &str, p: Pos) -> Pos {
-    let i = p.cnum.checked_sub(1).unwrap_or(0);
+    let i = p.cnum.saturating_sub(1);
     if i < line.len() {
         let mut j = i;
         while j > 0 && !line.is_char_boundary(j) {
@@ -45,8 +40,8 @@ pub fn pos_next(line: &str, p: Pos) -> Pos {
         }
         if let Some(c) = line[j..].chars().next() {
             let charlen = c.len_utf8();
-            if p.cnum + charlen <= line.len() {
-                return Pos::new(p.lnum, p.cnum + charlen);
+            if j + charlen < line.len() {
+                return Pos::new(p.lnum, j + charlen + 1);
             }
         }
     }
@@ -69,7 +64,11 @@ pub fn pos_prev(line: &str, prev_line: &str, p: Pos) -> Pos {
         }
         Pos::new(p.lnum, k + 1)
     } else {
-        Pos::new((p.lnum - 1).max(1), prev_line.len().max(1))
+        let last = prev_line
+            .char_indices()
+            .next_back()
+            .map_or(1, |(i, _)| i + 1);
+        Pos::new(p.lnum.saturating_sub(1).max(1), last)
     }
 }
 
@@ -95,8 +94,8 @@ pub struct Delim {
     pub augment_unresolved: BTreeMap<Grp, Grp>,
     pub highlighting: bool,
     pub match_index: usize,
-    /// Treesitter engine cache id (0 = classic engine delim).
-    pub ts_id: u64,
+    /// Tree-sitter scope metadata, shared by entries in a matching list.
+    pub ts: Option<std::rc::Rc<crate::treesitter::CachedDelim>>,
 }
 
 impl Delim {
@@ -124,8 +123,10 @@ impl Delim {
 #[derive(Clone, Debug, Default)]
 pub struct MatchingList {
     pub delims: Vec<Delim>,
-    pub next: Vec<usize>,
-    pub prev: Vec<usize>,
+    pub seed: usize,
+    /// A virtual, zero-width close marks the scope end but is skipped by
+    /// circular motions. All nonempty entries are contiguous in source order.
+    pub cycle_len: usize,
 }
 
 impl MatchingList {
@@ -145,23 +146,39 @@ impl MatchingList {
         self.delims.last().unwrap()
     }
 
-    /// Index of the seed delim's entry: list entries built from scan
-    /// results carry the MID_SENTINEL word_id, while the seed entry is a
-    /// clone of the original delim and keeps its real word_id.
     pub fn seed_index(&self) -> usize {
-        self.delims
-            .iter()
-            .position(|d| d.word_id != MID_SENTINEL)
-            .unwrap_or(0)
+        self.seed
     }
 
-    /// Link target after sentinel adjustment (delim.vim:138-144).
     pub fn next_of(&self, i: usize) -> usize {
-        self.next[i]
+        if i + 1 < self.cycle_len {
+            i + 1
+        } else {
+            0
+        }
     }
 
     pub fn prev_of(&self, i: usize) -> usize {
-        self.prev[i]
+        if i > 0 {
+            i - 1
+        } else {
+            self.cycle_len.saturating_sub(1)
+        }
+    }
+
+    /// Take one step explicitly to handle a seed at a virtual close. From
+    /// there the motion is periodic, even for a very large user count.
+    pub fn advance(&self, i: usize, down: bool, count: usize) -> usize {
+        if count == 0 || self.cycle_len == 0 {
+            return i;
+        }
+        let n = self.cycle_len;
+        let remaining = (count - 1) % n;
+        if down {
+            (self.next_of(i) + remaining) % n
+        } else {
+            (self.prev_of(i) + n - remaining) % n
+        }
     }
 }
 
@@ -170,10 +187,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pos_val_ordering() {
+    fn counted_motion_wraps_and_skips_virtual_end() {
+        for n in 1..=8 {
+            let list = MatchingList {
+                cycle_len: n,
+                ..Default::default()
+            };
+            for start in 0..=n {
+                for down in [false, true] {
+                    let mut i = start;
+                    for count in 0..=4 * n {
+                        assert_eq!(list.advance(start, down, count), i);
+                        i = if down {
+                            if i + 1 >= n {
+                                0
+                            } else {
+                                i + 1
+                            }
+                        } else if i == 0 {
+                            n - 1
+                        } else {
+                            i - 1
+                        };
+                    }
+                    let count = usize::MAX;
+                    assert_eq!(
+                        list.advance(start, down, count),
+                        list.advance(start, down, 1 + (count - 1) % n)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn position_ordering() {
         assert!(Pos::new(10, 5).smaller(&Pos::new(11, 1)));
         assert!(Pos::new(10, 5).larger(&Pos::new(10, 4)));
-        assert_eq!(Pos::new(1, 1).val(), 100001);
+        assert!(Pos::new(1, 100_000) < Pos::new(1, 100_001));
+        assert!(Pos::new(1, 200_000) < Pos::new(2, 1));
     }
 
     #[test]
@@ -192,6 +244,7 @@ mod tests {
         // "é" is 2 bytes
         assert_eq!(pos_next("éx", Pos::new(1, 1)), Pos::new(1, 3));
         assert_eq!(pos_prev("éx", "", Pos::new(1, 3)), Pos::new(1, 1));
+        assert_eq!(pos_prev("x", "a一", Pos::new(2, 1)), Pos::new(1, 2));
     }
 
     #[test]
@@ -209,7 +262,7 @@ mod tests {
             augment_unresolved: BTreeMap::new(),
             highlighting: false,
             match_index: 0,
-            ts_id: 0,
+            ts: None,
         };
         assert_eq!(d.end_offset(), 2);
         assert_eq!(d.end_pos(), Pos::new(1, 3));

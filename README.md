@@ -1,83 +1,63 @@
 # nvim-matchup-rs
 
-A Rust rewrite of [vim-matchup](https://github.com/andymass/vim-matchup), the Neovim plugin for matching delimiters
-(`if`/`endif`, `function`/`endfunction`, `{`/`}`, `<div>`/`</div>`, ...). Built on
-[nvim-oxi](https://github.com/noib3/nvim-oxi) and exposed to Neovim as the Lua module `matchup_rs`.
+A native Neovim plugin for navigating, selecting and highlighting matching delimiters.
+It handles pairs such as `(` and `)`, multi-part blocks such as `if`, `else` and `end`,
+and opening and closing tags. It is a Rust port of [vim-matchup](https://github.com/andymass/vim-matchup).
 
-Both of vim-matchup's matching engines are implemented natively in Rust:
+## Install
 
-- **classic engine** - the `b:match_words`/`&matchpairs` regex engine. Vim-magic regular expressions are translated to
-  fancy-regex (with deferred obligations for constructs fancy-regex cannot express, e.g. variable-width `\@<=`), and the
-  `searchpos`/`searchpairpos` cursor loops are replaced by single-pass depth-counting scans. Scan unions are
-  additionally compiled as lookaround-free over-approximations for the `regex` crate's DFA; exactness is restored by an
-  anchored per-word classify step with first-byte dispatch and literal-prefix filtering.
-- **treesitter engine** - a pure-Rust port of `lua/treesitter-matchup/internal.lua`. Grammar parsers are `dlopen`ed from
-  the runtimepath (`libloading`), `matchup.scm` queries are compiled with the `tree-sitter` crate (including
-  `; inherits:` concatenation and the `#eq?`, `#not-has-parent?`, `#lua-match?`, `#offset!` extensions), and trees are
-  cached per buffer and re-parsed incrementally. **No `vim.treesitter` Lua API is called.**
-
-## Features
-
-| area                                                                                                                                                                        | status     |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
-| matchparen highlighting (extmarks, `MatchParen(Cur)`/`MatchWord(Cur)`, fade, deferred debounce, background highlight)                                                       | done       |
-| offscreen matches, `status` method (statusline + scroll-refresh timer)                                                                                                      | done       |
-| motions `%`, `g%`, `[%`, `]%`, `z%`, `N%` override, operator-pending + visual                                                                                               | done       |
-| text objects `i%`, `a%` (visual + operator-pending, linewise operators, html quirks)                                                                                        | done       |
-| `b:match_skip` (`s:`/`S:`/`r:`/`R:` and raw expressions), `b:match_words` (backrefs, augments, `\zs`, hlend, midmap)                                                        | done       |
-| treesitter engine (parsers via `libloading`, incremental parsing, scope/open/mid/close model, scope-end virtual text)                                                       | done       |
-| `setup(opts)` configuration, native per-filetype definitions applied via `FileType` autocmd, commands (`NoMatchParen`, `DoMatchParen`, `MatchupReload`, `MatchupShowTimes`) | done       |
-| offscreen `popup` method, surround, transmute, where-am-I, mouse, Vim 8                                                                                                     | not ported |
-
-## Build
-
-Requires Rust (stable) and Neovim >= 0.11. The build was developed against Neovim 0.13.0-dev, whose C ABI drifted from
-what nvim-oxi 0.6 assumes: `nvim_call_function` gained a leading channel id, `nvim_echo`'s return type changed, and the
-`nvim_create_autocmd` keyset layout shifted so oxi's Lua-ref callbacks register but never fire. `src/nvimrs.rs`
-re-declares those functions with their true 0.13 signatures, so the plugin uses direct native calls and real Rust
-autocmd callbacks throughout - it never routes through `api::eval`. A native `nvim_eval` wrapper remains only for the
-three genuinely-arbitrary vimscript expressions (expression-valued `b:match_words`, raw `b:match_skip`, and the
-linewise-operator config); everything else is a typed native call.
-
-Build the native module from inside nvim with the Lua helper:
-
-```vim
-:lua require('matchup_rs.build').build()
-```
-
-or headlessly:
+Use a current stable Rust toolchain, `make` and Neovim 0.11 or newer with LuaJIT.
+Run this command in the plugin directory.
 
 ```sh
-nvim --headless "+lua require('matchup_rs.build').build():wait()" +qa
+make install
 ```
 
-`build()` runs `cargo build --release` in a `vim.async` task (spawned via `vim.system`, so it does not block nvim;
-`--manifest-path`/`--target-dir` leave your working directory untouched), notifies on completion, and captures compiler
-output to a log you can open with `require('matchup_rs.build').build_log()`. It returns the task, so headless builds can
-block until it finishes with `build():wait()`. On success it picks the right artifact per
-platform (`libmatchup_rs.so` on Linux, `libmatchup_rs.dylib` on macOS, `matchup_rs.dll` on Windows) and atomically
-copies it to `lua/matchup_rs.so` (`.dll` on Windows) where `require('matchup_rs')` finds it. Because it is async, a
-running nvim loads the new module on the _next_ start. Options: `build({ profile = 'debug' })`,
-`build({ dir = '<repo root>' })`, and `build({ touch = true })` (touch `src/*.rs` first - a stale-mtime workaround on
-WSL2/drvfs). It needs a Rust toolchain on `PATH`. Equivalent manual steps:
+This builds the locked release and installs the native module under `lua/` by atomic rename.
+Restart any Neovim instance that already loaded the module. Put the plugin and its `after/`
+directory on `runtimepath`, as Neovim packages normally do. For an optional package, run
+`:packadd nvim-matchup-rs` first. Activate the plugin in your Neovim configuration with
 
-```sh
-cargo build --release
-cp target/release/libmatchup_rs.so lua/matchup_rs.so   # .dylib on macOS, .dll on Windows
+```lua
+require('matchup_rs').setup()
 ```
 
-Add the repository to your `runtimepath` (e.g. your plugin manager). The compiled module must sit at `lua/matchup_rs.so`
-inside the plugin directory. Treesitter grammars are picked up from the standard runtimepath `parser/` directories; the
-`after/queries/*/matchup.scm` files ship with the plugin.
+The optional build helper uses `vim.async` on newer Neovim builds.
+`:lua require('matchup_rs.build').build()` starts a background build.
+Use `:lua require('matchup_rs.build').build_log()` for its log.
 
-## Usage
+The same release module has been tested on Linux x86-64 with Neovim 0.11.0, 0.12.0,
+0.13.0 and 0.14.0-dev (`fccbf6028b`). Some hot paths use version-specific C API
+signatures. New development snapshots can change that ABI. Other platforms are unverified.
 
-Add the repository to your `runtimepath`. The plugin is **inert until you call `setup`** - putting it on the runtimepath
-only makes `require('matchup_rs')` available; nothing is mapped, highlighted or configured until you call:
+## Using the plugin
+
+| Keys | Action |
+| --- | --- |
+| `%` and `g%` | Cycle forward or backward through the matching delimiters |
+| `[%` and `]%` | Jump to an unmatched opening or closing delimiter |
+| `z%` | Move inside the next block |
+| `i%` and `a%` | Select inside or around a pair in visual or operator-pending mode |
+| `<C-G>%` | Jump to a match in insert mode |
+
+Use `<Plug>(matchup-Z%)` to bind a normal-mode jump inside the previous block.
+The plugin respects existing custom mappings and aliases to its `<Plug>` actions.
+It takes over stock matchit mappings and matchparen highlighting during setup.
+Disabling a mapping group restores the stock mappings it replaced and leaves later
+user overrides intact.
+
+- `:NoMatchParen` clears and disables highlighting. `:DoMatchParen` turns it back on.
+- `:MatchupReload` resets the buffer caches and allows timed-out parsers to retry.
+- `:MatchupShowTimes` displays the collected timings.
+
+## Configuration
+
+A new `setup` call reapplies defaults and then the given options. Configuration and
+runtime state live in Rust. The plugin reads no `g:matchup_*` option globals.
 
 ```lua
 require('matchup_rs').setup({
-  -- every key is optional; omitted keys use these defaults
+  -- All keys are optional. These are the defaults on Neovim 0.11.2 and newer.
   mappings = true,                       -- master switch for all keymaps
   max_lines = 0,                         -- disable matchup for buffers with
                                          -- more than this many lines (0 = off)
@@ -88,7 +68,7 @@ require('matchup_rs').setup({
   matchparen = {
     enable = true, stopline = 400, timeout = 300, insert_timeout = 60,
     singleton = false, pumvisible = true, nomode = '', hi_background = false,
-    offscreen = { method = 'status' },   -- or `false` to disable offscreen
+    offscreen = { method = 'status', scrolloff = 0 }, -- false disables previews
     start_sign = '▶', end_sign = '◀',
     deferred = false, deferred_show_delay = 50, deferred_hide_delay = 700,
     deferred_fade_time = 0,
@@ -96,7 +76,7 @@ require('matchup_rs').setup({
   motion   = { enable = true, cursor_end = true, override_Npercent = 6, keepjumps = false },
   text_obj = { enable = true, linewise_operators = { 'd', 'y' } },
   treesitter = {
-    enable = true,                       -- default follows has('nvim-0.11.2')
+    enable = true,
     disabled = {}, stopline = 400, enable_quotes = true,
     include_match_words = false, disable_virtual_text = false,
     max_lines = 2000,                    -- use the classic engine instead for
@@ -105,150 +85,114 @@ require('matchup_rs').setup({
 })
 ```
 
-`setup()` claims `%`, `g%`, `[%`, `]%`, `z%` (normal/visual/operator-pending) and `i%`/`a%` (visual/operator-pending),
-installs the `<Plug>(matchup-*)` maps, defines the `MatchParenCur`/`MatchWord`/`MatchBackground` highlight groups and
-the `NoMatchParen`/`DoMatchParen`/`MatchupReload`/`MatchupShowTimes` commands, and neutralizes `matchit`/`pi_paren`. It
-is re-runnable, so calling it again reconfigures. There are **no `g:matchup_*` option globals** - configuration lives
-entirely in the `setup` table. Option names mirror vim-matchup's `g:matchup_<group>_<name>`, nested and de-prefixed
-(e.g. `g:matchup_treesitter_disable_virtual_text` -> `treesitter.disable_virtual_text`).
+Timeouts and delays use milliseconds. Highlighting checks its own deadline during
+searches. An expensive position can skip a highlight and retry on the next update.
+Individual host calls and regex evaluations can run past the deadline. Some filetypes
+have a tighter default, such as 100 ms for OCaml. Enable `matchparen.deferred` to wait
+for a pause before highlighting. The `status` preview updates on scroll and resize
+events and restores the previous window statusline when cleared.
 
-**Highlight timeout.** `matchparen.timeout` (milliseconds, default 300; `matchparen.insert_timeout`, default 60, applies
-in insert mode) is a cooperative budget for locating the match: the delimiter scans check it and abort once it is
-exceeded, so an expensive cursor position skips its highlight instead of stalling editing. The budget is reset at the
-start of every highlight cycle (each `CursorMoved`). A few filetypes ship a tighter built-in override - OCaml uses
-100 ms (`ft_matchparen_timeout`, from the native per-filetype definitions) - and the global value covers everything
-else. For further cost control, `max_lines` disables matchup entirely on oversized buffers, and `matchparen.deferred`
-(with `deferred_show_delay` / `deferred_hide_delay`) debounces highlighting until the cursor pauses.
+- `max_lines` limits the whole plugin. Zero allows any buffer size.
+- `treesitter.max_lines` limits only Tree-sitter. Larger buffers use classic matching.
+  Zero allows parsing at any size. Tree-sitter defaults to enabled from Neovim 0.11.2.
+- `treesitter.include_match_words` keeps short `match_words` rules with no ASCII
+  letters when a tree is active. Ordinary `matchpairs` remain available.
+  `treesitter.disabled` accepts filetypes and grammar names.
 
-Per-filetype delimiter definitions (`match_words`, `match_skip`, `midmap`, ...) are built into the Rust module
-(`src/ftplugin.rs`, a port of vim-matchup's `after/ftplugin/*.vim`) and applied from a `FileType` autocmd, so no
-vimscript ftplugin files are shipped. **All plugin config and runtime state lives in Rust** (`State.ft_config` and the
-`State` cells) - the plugin never writes `b:`/ `g:`/`w:` config variables. It only _reads_ nvim's own runtime/matchit
-inputs (base `b:match_words`, `b:match_ignorecase`, `&matchpairs`) as a fallback for filetypes without a native
-definition, so a user-set `b:match_words` is still honored. There is no vim-matchup compatibility layer
-(`matchup#util#*`, `MatchupStatusOffscreen()`, the `g:loaded_matchup` claim are all gone); the only globals it sets
-belong to _other_ plugins (`g:loaded_matchit`, `g:loaded_matchparen`, `g:vimtex_matchparen_enabled`) and are set from
-Rust.
+## Matching behavior
+
+**Classic matching** uses `matchpairs`, native filetype definitions and buffer-local
+`match_words` rules. Rust translates Vim patterns, scans for candidate positions and
+checks the exact match, including word boundaries, syntax constraints and backreferences.
+Simple punctuation pairs use byte scans. Reverse scans start near the cursor and retain
+the whole line for anchors, overlapping matches and lookaround. The engine fetches
+buffer text in 128-line blocks as needed, keyed by buffer and revision.
+
+**Tree-sitter matching** loads installed parsers from `parser/` on the runtime path
+and reads `queries/<language>/matchup.scm`, including the queries in `after/`.
+It uses the Rust `tree-sitter` crate directly. Each buffer caches a tree and a small
+number of query regions. After an edit, the engine checks the recorded changed range
+against the previous revision and uses a full snapshot when it cannot establish the
+range. Large enclosing scopes can expand beyond the initial query region. Missing
+grammars and failed parses fall back to classic rules. A root parse exceeding the
+250 ms cooperative budget disables further attempts for that buffer until reload
+or unload.
+
+Markdown supports first-level inline content and fenced code with an installed grammar
+and matching queries. General nested language injections and custom Lua language
+registrations are outside this implementation. Other limitations include incomplete
+Vim regex dialect support, syntax-based coloring in statusline previews, and no
+popup preview, surround or transmute commands.
+
+**Trusted configuration** matters. Native filetype rules can extend or replace the
+buffer's defaults. Later changes to the buffer variables take precedence while
+their values differ from the original inputs. `buffer_config()` reports the effective rules.
+Expression-valued `b:match_words`, raw `b:match_skip` and applicable custom operator
+expressions can execute through Neovim. Only set them from trusted sources.
 
 ## Performance
 
-`bench/` contains two harnesses, each running one headless nvim per engine over identical buffers: `bench/run.sh`
-(classic engine) and `bench/ts_run.sh` (treesitter engine, fresh process per engine+file). Full tables in
-[bench/RESULTS.md](bench/RESULTS.md); headlines below are medians, geometric mean over 2k/10k/50k-line synthetic
-vim/C/lua files plus a real 50k-line vimscript corpus.
+`make bench-local` runs the [Rust benchmark driver](bench/hotpaths.rs) inside headless
+Neovim. It tests each result, discards one warm-up and reports the median and p95 in
+microseconds, including the editor calls. The following table compares release builds
+of this project on a Linux x86-64 Xeon E5-2682 v4 with Neovim 0.14.0-dev (`fccbf6028b`).
+Each entry is the median of three run medians. The warm operations reuse state in a
+single editor process per run.
 
-**Classic engine** - faster across the board. Since the per-buffer line-snapshot cache, the trivial ops are no longer at
-parity (they used to refetch the whole buffer on every call). The overall geometric mean is methodology/machine-sensitive
-(the original's large-file cost grows with iteration count as its delim memo thrashes, so a low-iteration run measures a
-smaller ratio). The robust per-operation medians from a clean same-session run (overall geomean **7.2x**):
+| Operation | `6fabddd` (µs) | Updated (µs) |
+| --- | ---: | ---: |
+| Match a short `(x)` pair | 16.1 | 7.6 |
+| Match the last pair in 20,000 bracket bytes with keyword rules | 6,339 | 13.3 |
+| Edit and match one line in 25,000 lines | 655 | 34.3 |
+| Match the first and last lines across 25,000 lines | 70,333 | 663 |
+| Find the enclosing pair after 501 sibling pairs | 4,740 | 31.4 |
+| Find outer braces around 1,000 unclosed parentheses | 524,369 | 10.5 |
+| Match a cached Lua function in 1,500 lines with Tree-sitter | 6,761 | 9.5 |
+| Change a Lua return value and match the function | 7,435 | 451 |
+| Refresh an offscreen preview with a long CJK line | 5,932 | 62.8 |
 
-- `get_surrounding` from deep inside a large file: **~25x** faster (geomean; the original's backward walk takes 0.1-94
-  _seconds_ per call on 50k-line files, while the Rust engine stays in the low milliseconds except on the real 50k-line
-  corpus, where both are seconds-scale). On the 50k _synthetic_ fixtures the target's surrounding block lies beyond
-  `delim_stopline`, so both engines return not-found there and the ratio measures bounded backward-walk speed, not a
-  found-pair speedup (verified: rust `nil`, original empty) - see [bench/RESULTS.md](bench/RESULTS.md)
-- `[%`-style motion: **~11x** faster (the original pins its 750 ms timeout on large files; the Rust engine finishes in
-  ~1-20 ms)
-- full-file `get_matching`: **~5-6x** faster (geomean; `matching_outer` 5.2x, `matching_middle` 5.8x) - was ~1x before
-  the snapshot cache
-- highlight cycle: **~2.4x** faster (geomean) - was at parity (~0.8-1.1x) before the cache
+During 240 edits of the 25,000-line fixture, median process RSS growth dropped from
+36,164 KiB to 0 KiB at the measurement resolution. RSS measures resident pages and
+does not count individual allocations. The [classic comparison](bench/RESULTS.md)
+uses a separate vim-matchup checkout and includes bounded searches that miss.
 
-**Treesitter engine** - pure-Rust port vs nvim's native `vim.treesitter` (fresh process per engine+file, 10k vim/C/lua
-buffers): **~1.3-2.7x** faster on `get_current` / `get_matching` and **~3.7-4.6x** on the highlight cycle - the snapshot
-cache lifted highlight the most, and lua is no longer at parity. The cold first call (which includes the full parse) is
-mixed - rust 59-154 ms vs orig 55-95 ms - since this port parses in Rust userspace via the `tree-sitter` crate while nvim
-reuses its incremental C-native parse; warm ops dominate interactive use.
+## Verification
 
-The treesitter engine's cost scales with the whole buffer rather than with the match: every operation needs a parsed
-tree. On a 12k-line C++ file the cold parse is ~270 ms and the cached steady state ~5-9 ms per operation, where the
-classic engine answers the same query in ~0.1 ms. `treesitter.max_lines` (default 2000) therefore falls back to the
-classic engine on oversized buffers; set it to `0` to keep treesitter everywhere.
+Use `make test` for Rust unit tests. `make smoke` builds and installs the release
+module, runs the [Rust integration suite](tests/headless/regression.rs) and checks
+highlights, motions and previews with both engines. `make headless` runs just the
+integration suite. These checks need the fixture grammars available on the runtime path.
 
-Parsing is also bounded by a 250 ms budget (`set_timeout_micros`), and a buffer that exceeds it gets no tree at all.
-Such a failure is latched per buffer: further operations fall back to the classic engine immediately instead of
-re-attempting the parse and re-paying the timeout on every cursor move and every keystroke. The latch also reports the
-buffer as treesitter-inactive, so the classic fallback keeps its full `b:match_words` rather than the treesitter-blanked
-set - without that, a timed-out parse would silently reduce matching to `&matchpairs` and lose every keyword delimiter.
-`:MatchupReload` clears the latch and retries. Note the fallback is only as good as the classic engine for that
-filetype: for C/C++, whose `b:match_words` is just `/*:*/`, a timed-out parse means braces and comments only.
-
-## Correctness
-
-`tests/diff/` runs **both engines** headlessly over every cursor position of sample vim/lua/C/html files and compares
-`get_current`/`get_next`/`get_prev`/ `get_matching`/`get_surrounding` outputs:
+For differential tests and reference benchmarks, set `ORIG` to a compatible
+vim-matchup checkout (tested with `0106b1a`). `SITE` should contain the installed
+`parser/` directory. The default is Neovim's data directory followed by `/site`.
 
 ```sh
-tests/diff/run.sh          # classic engine: all 1308 positions match exactly
-TS=1 tests/diff/run.sh     # treesitter engine: cur/next/prev/matching match
-                           # exactly; get_surrounding differs only where the
-                           # original degrades (see below)
+export ORIG=/path/to/vim-matchup
+export SITE="$HOME/.local/share/nvim/site"
+make diff diff-ts
+python3 bench/gen.py
+make bench
+make bench-ts
 ```
 
-In treesitter mode the original intermittently returns empty surroundings in long sessions: its `get_surrounding` memo
-holds delim dicts whose `_id` entries were evicted from its 150-slot uuid LRU, so `get_matching` then fails. A
-fresh-process original agrees with the Rust results at every such position (the Rust port bypasses the memo while
-treesitter is active and stays correct); the comparer reports these as an explicit note instead of a mismatch.
+The diff harness compares current, next, previous, matching and enclosing results at
+1,308 positions in Vim, Lua, C and HTML samples. It refreshes the reference's
+Tree-sitter memo at each position to avoid stale delimiter IDs. All differences fail
+the comparison. `make bench` writes `bench/RESULTS.md` and can take tens of minutes.
+`make bench-ts` runs each file in a fresh process with `treesitter.max_lines = 0`
+and verifies that both plugins used Tree-sitter.
 
-Also: `cargo test` covers the regex translator, capture-group scanner, `match_words` parser (backrefs, group
-renumbering, augments), `&iskeyword` class builder, skip compilation and position helpers.
+## Source guide
 
-The native filetype definitions (`src/ftplugin.rs`) are verified byte-for-byte against vim-matchup's
-`after/ftplugin/*.vim`: a headless harness sets each of the 16 supported filetypes under both plugins and diffs the
-resulting config - read from Rust via the `buffer_config()` introspection export on the Rust side and from
-`b:match_words`/`b:match_skip`/`b:match_midmap`/`&matchpairs` on the original - both with default prefs and with the
-`matchpref` branches (`nolists`/`tagnameonly`/`template`/`relax_env`) enabled. All 16 match exactly in both modes.
-
-## Layout
-
-```
-src/
-  vimregex.rs    vim-magic -> fancy-regex translator (obligations, scan mode,
-                 first-byte/literal-prefix analysis)
-  words.rs       b:match_words/&matchpairs parser (loader.vim port)
-  state.rs       per-buffer compiled state, caches, setup(opts) config, the
-                 Rust FtConfig store + all runtime state cells, perf
-  skip.rs        b:match_skip evaluation
-  engine.rs      get_delim / get_matching / get_surrounding / jump_target
-  treesitter.rs  pure-Rust treesitter engine
-  ftplugin.rs    native per-filetype definitions (after/ftplugin port); builds
-                 FtConfig from a FileType autocmd (no b: vars written)
-  matchparen.rs  highlighting, offscreen status, deferred + scroll timers
-  motion.rs      %, g%, [%, ]%, z% + operator-pending machinery
-  textobj.rs     i%, a%
-  nvimrs.rs      native nvim C-API FFI (0.13-dev ABI) - call_function, autocmd
-                 callbacks, options/vars, echo; replaces the ABI-broken oxi paths
-  lib.rs         Lua module surface (setup, activation, raw engine API,
-                 autocmd/keymap wiring)
-lua/matchup_rs/build.lua     Lua build helper: require('matchup_rs.build').build()
-autoload/matchup/rs.vim      stateless vimscript shims only: timers, raw skip
-                             eval, effective-position accessors, op re-feed,
-                             indentexpr trick (no plugin state)
-after/queries/               treesitter queries, copied from vim-matchup (MIT)
-tests/diff/                  cross-engine correctness harness
-bench/                       benchmark harness + results
-```
-
-The plugin is a pure Lua module: adding it to `runtimepath` does nothing until you call
-`require('matchup_rs').setup{...}` (there is no `plugin/` script). All mutable state - config, timers, activation,
-effective cursor, offscreen statusline - is held in the Rust `State`; vimscript/lua hold none.
-
-## Security notes
-
-Like vim-matchup, the engine evaluates buffer-local configuration: expression-valued `b:match_words` (via `eval`,
-mirroring upstream's `execute 'let ...'`) and raw `b:match_skip` expressions (via a vimscript shim, mirroring upstream's
-`execute 'return ...'`). These values are set by ftplugins/user config; anyone able to set them can already execute
-vimscript. All other dynamic `eval` strings interpolate integers only, or strings passed through single-quoted vimscript
-literals.
-
-## Known limitations / future work
-
-- Treesitter: no injected-language (nested parser) support yet - only the root language tree is queried; offscreen
-  statusline text uses `synID` coloring rather than treesitter highlight groups.
-- Incremental treesitter parsing diffs the previous buffer text at line granularity (full text re-fetch on each
-  changedtick); an `on_bytes`-style edit feed would avoid the fetch on large buffers.
-- Offscreen `popup` method, surround, transmute, where-am-I and Vim 8 support are not ported.
+- `src/engine.rs`, `lines.rs`, `vimregex.rs`, `words.rs` and `skip.rs` implement classic matching.
+- `src/treesitter.rs` loads grammars, updates trees and resolves query captures.
+- `src/motion.rs`, `textobj.rs` and `matchparen.rs` implement editing and rendering.
+- `src/state.rs` and `ftplugin.rs` manage options, filetype rules and caches.
+- `src/lua.rs`, `setup.rs` and `keymaps.rs` register native Rust callbacks using `mlua`.
+  `src/nvimrs.rs` contains version-specific bindings alongside `nvim-oxi`.
 
 ## License
 
-MIT. `after/queries/` is copied verbatim from vim-matchup (MIT, (c) Andy Massimino); `src/ftplugin.rs` is a port of
-vim-matchup's `after/ftplugin/*.vim` delimiter definitions.
+MIT. The queries in `after/queries/` come from vim-matchup (MIT, © Andy Massimino).
+`src/ftplugin.rs` ports its `after/ftplugin/*.vim` delimiter definitions.

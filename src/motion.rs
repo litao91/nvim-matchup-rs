@@ -1,100 +1,70 @@
-//! Motions: %, g%, [%, ]%, z%, Z%, insert-mode <c-g>%.
+//! Motions for `%`, `g%`, `[%`, `]%`, `z%`, `Z%` and insert-mode `<C-G>%`.
 //! Port of autoload/matchup/motion.vim.
 
-use std::rc::Rc;
-
-use nvim_oxi::api;
-use nvim_oxi::{Array, Object};
+use crate::nvimrs::normal;
+use nvim_oxi::Array;
 
 use crate::engine::{self, Ctx, Direction, GetDelimOpts, MatchOpts, SurroundOpts};
-use crate::state::State;
-use crate::types::{pos_next, pos_prev, Delim, MatchingList, Pos};
+use crate::types::{pos_next, pos_prev, Delim, Pos};
 use crate::words::SideQuery;
-
-type SharedState = Rc<State>;
 
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
 
-fn normal(cmd: &str) {
-    let _ = api::command(&format!("normal! {cmd}"));
-}
-
-fn set_cursor(win: &mut nvim_oxi::api::Window, ctx: &Ctx, p: Pos) {
-    let mut cnum = p.cnum;
-    if let Some(line) = ctx.lines.get1(p.lnum) {
-        let len = line.len();
-        if cnum > len + 1 {
-            cnum = len + 1;
-        }
-        // clamp to a char boundary
-        let mut c0 = cnum - 1;
-        while c0 > 0 && !line.is_char_boundary(c0) {
-            c0 -= 1;
-        }
-        cnum = c0 + 1;
-    }
-    // nvim_win_set_cursor: line is 1-based, col is 0-based
-    let r = win.set_cursor(p.lnum, cnum.saturating_sub(1));
+pub(crate) fn set_cursor(win: &mut nvim_oxi::api::Window, ctx: &Ctx, p: Pos) {
+    // Neovim uses zero-based byte columns. Forced exclusive motions can
+    // reach column zero or the middle of a multibyte character.
+    let col = p.cnum.saturating_sub(1);
+    let col = ctx
+        .lines
+        .get1(p.lnum)
+        .map_or(col, |line| line.floor_char_boundary(col));
+    let r = win.set_cursor(p.lnum, col);
     crate::matchparen::trace_with(|| {
         format!(
             "set_cursor({},{}) -> {:?} now {:?}",
             p.lnum,
-            cnum,
+            col + 1,
             r.as_ref().err().map(|e| format!("{e:?}")),
             win.get_cursor()
         )
     });
 }
 
-/// Port of matchup#motion_force (matchup.vim:167).
-fn motion_force() -> String {
-    let mode: String = crate::nvimrs::get_mode_full().unwrap_or_default();
-    if mode.len() >= 3 && mode.starts_with("no") {
-        mode[2..3].to_string()
-    } else {
-        String::new()
-    }
+/// Start a selection only after the motion has a valid destination. Starting
+/// visual mode before the search makes a failed d% delete the current byte.
+fn select_for_operator(force: &str) {
+    normal(if force.is_empty() { "v" } else { force });
 }
 
 #[derive(Debug)]
-#[allow(dead_code)] // batched in one eval for port fidelity
 struct Vars {
     count: i64,
     count1: i64,
     operator: String,
-    register: String,
     selection: String,
-    visualmode: String,
     foldopen: String,
     startofline: bool,
 }
 
 fn read_vars(ctx: &Ctx) -> Vars {
-    use crate::nvimrs::{call_fn0_as, get_option_as, get_vvar_as};
-    let count = get_vvar_as::<i64>("count").unwrap_or(0);
-    let count1 = get_vvar_as::<i64>("count1").unwrap_or(0).max(1);
-    let register = get_vvar_as::<String>("register").unwrap_or_default();
-    let selection = get_option_as::<String>("selection", 0, 0).unwrap_or_default();
-    let visualmode = call_fn0_as::<String>("visualmode").unwrap_or_default();
-    let foldopen = get_option_as::<String>("foldopen", 0, 0).unwrap_or_default();
-    let startofline = get_option_as::<bool>("startofline", 0, 0).unwrap_or(false);
-    // v:operator is sticky: it keeps the last operator until another one runs,
-    // so a stale "g@" from any operatorfunc-based operator (mini.surround, gq)
-    // would make plain normal-mode motions look operator-pending. Only the
-    // stash op_motion sets for the duration of the re-feed counts, matching
-    // upstream's script-local s:v_operator (motion.vim:14-21).
-    let operator = ctx.state.op_operator.borrow().clone();
+    use crate::nvimrs::{get_option_as, option_string, Scope};
+    let count = Scope::Vim.number("count").unwrap_or(0);
+    // v:operator is sticky. Read it only during an actual pending operator,
+    // before entering Visual mode changes the count and forced motion type.
+    let operator = if ctx.mode.starts_with("no") {
+        Scope::Vim.text("operator").unwrap_or_default()
+    } else {
+        String::new()
+    };
     Vars {
         count,
-        count1,
+        count1: count.max(1),
         operator,
-        register,
-        selection,
-        visualmode,
-        foldopen,
-        startofline,
+        selection: option_string("selection", 0, 0).unwrap_or_default(),
+        foldopen: option_string("foldopen", 0, 0).unwrap_or_default(),
+        startofline: get_option_as::<bool>("startofline", 0, 0).unwrap_or(false),
     }
 }
 
@@ -108,18 +78,19 @@ fn ensure_visual() {
 }
 
 fn in_indentexpr() -> bool {
-    crate::nvimrs::call_fn0_as::<i64>("matchup#rs#in_indentexpr").unwrap_or(0) != 0
+    let args = Array::from_iter([crate::nvimrs::literal(c"<stack>")]);
+    crate::nvimrs::call_string("expand", &args).is_some_and(|stack| stack.contains("GetVimIndent"))
 }
 
 /// Port of matchup#pos#next_eol (pos.vim:49).
-fn pos_next_eol(ctx: &Ctx, p: Pos) -> Pos {
+pub(crate) fn pos_next_eol(ctx: &Ctx, p: Pos) -> Pos {
     let line = ctx.lines.get1(p.lnum).unwrap_or("");
     if p.cnum > line.len() {
         return Pos::new(p.lnum + 1, 1);
     }
     let next = pos_next(line, p);
     if next.lnum > p.lnum {
-        Pos::new(p.lnum, p.cnum + 1)
+        Pos::new(p.lnum, line.len() + 1)
     } else {
         next
     }
@@ -138,36 +109,75 @@ fn pos_prev_eol(ctx: &Ctx, p: Pos) -> Pos {
 }
 
 fn in_whitespace(ctx: &Ctx, p: Pos) -> bool {
-    let line = ctx.lines.get1(p.lnum).unwrap_or("");
-    match line.as_bytes().get(p.cnum.saturating_sub(1)) {
-        Some(b) => (*b as char).is_whitespace(),
-        None => false,
-    }
+    ctx.lines
+        .get1(p.lnum)
+        .and_then(|line| line.get(p.cnum.saturating_sub(1)..))
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(char::is_whitespace)
 }
 
-fn in_indent(ctx: &Ctx, p: Pos) -> bool {
-    if p.cnum == 0 {
-        return false;
-    }
-    let line = ctx.lines.get1(p.lnum).unwrap_or("");
-    let end = (p.cnum).min(line.len());
-    let mut e = end;
-    while e > 0 && !line.is_char_boundary(e) {
-        e -= 1;
-    }
-    line[..e].chars().all(|c| c.is_whitespace())
-}
-
-fn seed_index(ml: &MatchingList) -> usize {
-    ml.delims
-        .iter()
-        .position(|d| d.word_id != crate::types::MID_SENTINEL)
-        .unwrap_or(0)
+/// Vim's indentation consists of spaces and tabs. An empty line has no
+/// character at column one, and any non-ASCII byte ends the indentation.
+pub(crate) fn in_indent(ctx: &Ctx, p: Pos) -> bool {
+    p.cnum > 0
+        && ctx
+            .lines
+            .get1(p.lnum)
+            .and_then(|line| line.as_bytes().get(..p.cnum))
+            .is_some_and(|prefix| prefix.iter().all(|b| matches!(b, b' ' | b'\t')))
 }
 
 // ---------------------------------------------------------------------------
 // % and g%
 // ---------------------------------------------------------------------------
+
+/// A forced characterwise % motion (e.g. dv%) excludes the high endpoint.
+/// Neovim's exclusive-linewise rule moves a column-one endpoint back to
+/// the previous line, selecting whole lines when the range starts in its
+/// indentation. Construct the same selection in either direction.
+fn select_exclusive(ctx: &Ctx, start: Pos, end: Pos, selection: &str) -> bool {
+    if start == end {
+        return false;
+    }
+    let (first, end) = (start.min(end), start.max(end));
+    let linewise = end.cnum == 1 && before_is_indent(ctx, first);
+    let mut last = if linewise {
+        Pos::new(end.lnum - 1, 1)
+    } else {
+        let line = ctx.lines.get1(end.lnum).unwrap_or("");
+        let prev = ctx.lines.get1(end.lnum.saturating_sub(1)).unwrap_or("");
+        pos_prev(line, prev, end)
+    };
+    if !linewise && selection == "exclusive" {
+        last = pos_next_eol(ctx, last);
+    }
+    let mut win = ctx.win.clone();
+    select_for_operator(if linewise { "V" } else { "v" });
+    set_cursor(&mut win, ctx, first);
+    normal("o");
+    set_cursor(&mut win, ctx, last);
+    true
+}
+
+fn before_is_indent(ctx: &Ctx, pos: Pos) -> bool {
+    let line = ctx.lines.get1(pos.lnum).unwrap_or("");
+    let prefix = pos.cnum.saturating_sub(1).min(line.len());
+    line.as_bytes()[..prefix]
+        .iter()
+        .all(|b| matches!(b, b' ' | b'\t'))
+}
+
+/// If both outer margins are blank, delete complete lines, including at
+/// EOF where a characterwise selection cannot reach the final newline.
+pub(crate) fn covers_lines(ctx: &Ctx, first: Pos, last: Pos) -> bool {
+    first.lnum < last.lnum
+        && before_is_indent(ctx, first)
+        && ctx.lines.get1(last.lnum).is_some_and(|line| {
+            line[line.ceil_char_boundary(last.cnum)..]
+                .bytes()
+                .all(|b| matches!(b, b' ' | b'\t'))
+        })
+}
 
 /// Port of matchup#motion#find_matching_pair (motion.vim:24).
 pub fn find_matching_pair(ctx: &Ctx, visual: bool, down: bool) -> bool {
@@ -181,7 +191,7 @@ pub fn find_matching_pair(ctx: &Ctx, visual: bool, down: bool) -> bool {
             ctx.cursor()
         )
     });
-    let force = motion_force();
+    let force = ctx.mode.strip_prefix("no").unwrap_or("");
     let is_oper = !vars.operator.is_empty();
 
     if visual && !is_oper {
@@ -195,26 +205,28 @@ pub fn find_matching_pair(ctx: &Ctx, visual: bool, down: bool) -> bool {
         if visual && is_oper {
             normal("V");
         }
-        let _ = api::command(&format!("normal! {}%", vars.count));
+        normal(&format!("{}%", vars.count));
         return true;
     }
 
     if in_indentexpr() {
-        ctx.state.perf.timeout_start(300.0);
+        ctx.timeout_start(300.0);
         let cur: i64 =
-            crate::nvimrs::call_fn_as("col", &Array::from_iter([Object::from(".")])).unwrap_or(0);
+            crate::nvimrs::call_fn_as("col", &Array::from_iter([crate::nvimrs::literal(c".")]))
+                .unwrap_or(0);
         let end: i64 =
-            crate::nvimrs::call_fn_as("col", &Array::from_iter([Object::from("$")])).unwrap_or(0);
+            crate::nvimrs::call_fn_as("col", &Array::from_iter([crate::nvimrs::literal(c"$")]))
+                .unwrap_or(0);
         let col: i64 = if cur >= end { 1 } else { 0 };
         if !vars.startofline && col != 0 {
             normal("^");
         }
     } else {
-        ctx.state.perf.timeout_start(1000.0);
+        ctx.timeout_start(1000.0);
     }
 
     let mut o = GetDelimOpts::new(Direction::Current, SideQuery::BothAll);
-    let mut delim = match engine::get_delim_multi(ctx, &o) {
+    let delim = match engine::get_delim_multi(ctx, &o) {
         Some(d) => d,
         None => {
             trace("FMP current empty, trying next");
@@ -254,18 +266,8 @@ pub fn find_matching_pair(ctx: &Ctx, visual: bool, down: bool) -> bool {
         return false;
     }
 
-    // walk links count1 times
-    let mut idx = seed_index(&ml);
-    trace_with(|| format!("FMP seed_idx {idx}"));
-    delim.match_index = ml.delims[idx].match_index;
-    for _ in 0..vars.count1 {
-        idx = if down {
-            ml.next_of(idx)
-        } else {
-            ml.prev_of(idx)
-        };
-    }
-    let target: Delim = ml.delims[idx].clone();
+    let idx = ml.advance(ml.seed_index(), down, vars.count1 as usize);
+    let target = &ml.delims[idx];
     trace_with(|| {
         format!(
             "FMP target {} {} {:?} side={:?} idx={idx}",
@@ -273,99 +275,50 @@ pub fn find_matching_pair(ctx: &Ctx, visual: bool, down: bool) -> bool {
         )
     });
 
-    if visual && is_oper {
-        ensure_visual();
+    let Some(start_pos) = ctx.cursor() else {
+        return false;
+    };
+    if !ctx.gopts.motion_keepjumps {
+        normal("m`");
     }
-
-    let exclusive = is_oper && force == "v";
+    let linewise_delete = vars.operator == "d"
+        && force.is_empty()
+        && if start_pos < target.pos() {
+            covers_lines(ctx, start_pos, target.end_pos())
+        } else {
+            covers_lines(ctx, target.pos(), start_pos)
+        };
+    if is_oper {
+        if force == "v" {
+            return select_exclusive(ctx, start_pos, target.pos(), &vars.selection);
+        }
+        select_for_operator(if linewise_delete { "V" } else { force });
+    }
     let forward = (down && target.side != crate::words::Side::Open)
         || target.side == crate::words::Side::Close;
 
     // go to the end of the delimiter, if necessary
     let mut column = target.cnum;
     if ctx.gopts.motion_cursor_end && !is_oper && forward {
-        column = engine::jump_target(ctx, &target);
-    }
-
-    let start_pos = match ctx.cursor() {
-        Some(p) => p,
-        None => return false,
-    };
-
-    if !ctx.gopts.motion_keepjumps {
-        normal("m`");
+        column = engine::jump_target(ctx, target);
     }
 
     // column position of last character in match
     let eom = target.cnum + target.end_offset();
 
+    let mut lnum = target.lnum;
     if is_oper && forward {
-        column = if exclusive {
-            column.saturating_sub(1)
-        } else {
-            eom
-        };
+        column = eom;
     }
-
     let mut win = ctx.win.clone();
 
-    if is_oper && exclusive && target.pos().smaller(&start_pos) {
-        normal("o");
-        let pl = ctx.lines.get1(start_pos.lnum).unwrap_or("");
-        let ppl = ctx
-            .lines
-            .get1(start_pos.lnum.saturating_sub(1))
-            .unwrap_or("");
-        let p = pos_prev(pl, ppl, start_pos);
-        set_cursor(&mut win, ctx, p);
-        normal("o");
-    }
-
-    // special handling for d% (motion.vim:107-130)
-    if vars.operator == "d" && start_pos.lnum != target.lnum && force.is_empty() {
-        let (tl, br, swap) = if start_pos.lnum <= target.lnum {
-            ((start_pos.lnum, start_pos.cnum), (target.lnum, eom), false)
-        } else {
-            (
-                (target.lnum, target.cnum),
-                (start_pos.lnum, start_pos.cnum),
-                true,
-            )
-        };
-        let tl_line = ctx.lines.get1(tl.0).unwrap_or("");
-        let br_line = ctx.lines.get1(br.0).unwrap_or("");
-        let tl_ok = {
-            let end = (tl.1 - 1).min(tl_line.len());
-            tl_line[..end].chars().all(|c| c == ' ' || c == '\t')
-        };
-        let br_ok = {
-            let start = br.1.min(br_line.len());
-            br_line[start..].chars().all(|c| c == ' ' || c == '\t')
-        };
-        if tl_ok && br_ok {
-            if swap {
-                normal("o");
-                set_cursor(&mut win, ctx, Pos::new(br.0, br_line.len() + 1));
-                normal("o");
-                column = 1;
-            } else {
-                normal("o");
-                set_cursor(&mut win, ctx, Pos::new(tl.0, 1));
-                normal("o");
-                column = br_line.len() + 1;
-            }
-        }
-    }
-
-    let mut lnum = target.lnum;
-
     // adjustments for 'selection' option
-    if forward && visual && vars.selection == "exclusive" {
+    if forward && visual && !linewise_delete && force != "V" && vars.selection == "exclusive" {
         let p = pos_next_eol(ctx, Pos::new(lnum, column));
         lnum = p.lnum;
         column = p.cnum;
     }
-    if !forward && is_oper && vars.selection == "exclusive" {
+    if !forward && is_oper && !linewise_delete && force != "V" && vars.selection == "exclusive" {
         normal("o");
         let cur = ctx.cursor().unwrap_or(start_pos);
         let p = pos_next_eol(ctx, cur);
@@ -390,19 +343,19 @@ pub fn find_matching_pair(ctx: &Ctx, visual: bool, down: bool) -> bool {
 
 /// Port of matchup#motion#find_unmatched (motion.vim:164).
 pub fn find_unmatched(ctx: &Ctx, visual: bool, down: bool, timeout: f64) -> bool {
-    ctx.state.perf.tic("motion#find_unmatched");
+    let timer = ctx.state.perf.tic("motion#find_unmatched");
     let vars = read_vars(ctx);
-    let force = motion_force();
+    let force = ctx.mode.strip_prefix("no").unwrap_or("");
     let is_oper = !vars.operator.is_empty();
     let exclusive = is_oper && force != "v" && force != "\x16";
 
     let mut count = vars.count1;
 
-    if visual {
+    if visual && !is_oper {
         ensure_visual();
     }
 
-    ctx.state.perf.timeout_start(timeout);
+    ctx.timeout_start(timeout);
 
     let mut new_pos: Option<Pos> = None;
     let mut found_delim: Option<Delim> = None;
@@ -418,9 +371,7 @@ pub fn find_unmatched(ctx: &Ctx, visual: bool, down: bool, timeout: f64) -> bool
         let (open, close, _ml) = match engine::get_surrounding(ctx, c, &opts) {
             Some(r) => r,
             None => {
-                ctx.state
-                    .perf
-                    .toc("motion#find_unmatched", &format!("fail{tries}"));
+                timer.toc(["fail0", "fail1", "fail2"][tries as usize]);
                 return false;
             }
         };
@@ -470,6 +421,9 @@ pub fn find_unmatched(ctx: &Ctx, visual: bool, down: bool, timeout: f64) -> bool
 
     let mut win = ctx.win.clone();
 
+    if is_oper {
+        select_for_operator(force);
+    }
     if down && !is_oper {
         new_pos.cnum = engine::jump_target(ctx, &delim);
     }
@@ -504,7 +458,7 @@ pub fn find_unmatched(ctx: &Ctx, visual: bool, down: bool, timeout: f64) -> bool
     }
     set_cursor(&mut win, ctx, new_pos);
 
-    ctx.state.perf.toc("motion#find_unmatched", "done");
+    timer.toc("done");
     true
 }
 
@@ -515,22 +469,23 @@ pub fn find_unmatched(ctx: &Ctx, visual: bool, down: bool, timeout: f64) -> bool
 /// Port of matchup#motion#jump_inside (motion.vim:254).
 pub fn jump_inside(ctx: &Ctx, visual: bool) -> bool {
     let vars = read_vars(ctx);
-    let force = motion_force();
+    let force = ctx.mode.strip_prefix("no").unwrap_or("");
     let save_pos = match ctx.cursor() {
         Some(p) => p,
         None => return false,
     };
 
-    ctx.state.perf.timeout_start(750.0);
+    ctx.timeout_start(750.0);
 
-    if visual {
+    if visual && vars.operator.is_empty() {
         ensure_visual();
     }
 
     let mut new_pos: Option<Pos> = None;
     for counter in 0..vars.count1 {
         let delim = if counter > 0 {
-            let o = GetDelimOpts::new(Direction::Next, SideQuery::Open);
+            let mut o = GetDelimOpts::new(Direction::Next, SideQuery::Open);
+            o.at = new_pos;
             engine::get_delim_multi(ctx, &o)
         } else {
             let o = GetDelimOpts::new(Direction::Current, SideQuery::Open);
@@ -566,6 +521,9 @@ pub fn jump_inside(ctx: &Ctx, visual: bool) -> bool {
 
     // exclusive motion except when dealing with whitespace
     let is_oper = !vars.operator.is_empty();
+    if is_oper {
+        select_for_operator(force);
+    }
     if is_oper && force != "v" && force != "\x16" {
         while in_whitespace(ctx, new_pos) {
             let line = ctx.lines.get1(new_pos.lnum).unwrap_or("");
@@ -607,7 +565,7 @@ pub fn jump_inside_prev(ctx: &Ctx, visual: bool) -> bool {
         None => return false,
     };
 
-    ctx.state.perf.timeout_start(750.0);
+    ctx.timeout_start(750.0);
 
     if visual {
         ensure_visual();
@@ -681,7 +639,7 @@ pub fn jump_inside_prev(ctx: &Ctx, visual: bool) -> bool {
 
 /// Port of matchup#motion#insert_mode (motion.vim:376).
 pub fn insert_mode(ctx: &Ctx) {
-    ctx.state.perf.timeout_start(0.0);
+    ctx.timeout_start(0.0);
     let mut o = GetDelimOpts::new(Direction::Current, SideQuery::BothAll);
     o.insertmode = true;
     let delim = match engine::get_delim_multi(ctx, &o) {
@@ -704,7 +662,7 @@ pub fn insert_mode(ctx: &Ctx) {
     if ml.len() < min_len {
         return;
     }
-    let idx = seed_index(&ml);
+    let idx = ml.seed_index();
     let target = &ml.delims[ml.next_of(idx)];
     let np = Pos::new(target.lnum, target.cnum + target.end_offset());
     let np = pos_next_eol(ctx, np);
@@ -712,281 +670,15 @@ pub fn insert_mode(ctx: &Ctx) {
     set_cursor(&mut win, ctx, np);
 }
 
-// ---------------------------------------------------------------------------
-// keymaps
-// ---------------------------------------------------------------------------
-
-/// Single-quote a string for vimscript eval (inputs are our own static
-/// mapping names; nvim_call_function is ABI-broken on nvim 0.13-dev).
-pub fn vim_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
-fn lhs_free(lhs: &str, mode: &str) -> bool {
-    // mirror s:map: only map when lhs is unmapped and nothing is mapped
-    // to the <Plug> sequence
-    let plug = format!("<Plug>(matchup-{lhs})");
-    let unmapped: String = crate::nvimrs::call_fn_as(
-        "maparg",
-        &Array::from_iter([Object::from(lhs), Object::from(mode)]),
-    )
-    .unwrap_or_default();
-    let has: i64 = crate::nvimrs::call_fn_as(
-        "hasmapto",
-        &Array::from_iter([Object::from(plug.as_str()), Object::from(mode)]),
-    )
-    .unwrap_or(0);
-    unmapped.is_empty() && has == 0
-}
-
-/// Operator-pending entry (port of matchup#motion#op, motion.vim:11).
-/// First invocation stashes v:operator and re-feeds
-/// `{wise}{count}<Plug>(plug)`; the re-entrant invocation (in_op set)
-/// performs the actual motion so vim resolves the pending operator from
-/// the cursor displacement with the forced motion type.
-pub fn op_motion(ctx: &Ctx, plug: &str) {
-    if ctx.state.in_op.get() {
-        match plug {
-            "matchup-%" => {
-                find_matching_pair(ctx, false, true);
-            }
-            "matchup-g%" => {
-                find_matching_pair(ctx, false, false);
-            }
-            "matchup-]%" => {
-                find_unmatched(ctx, false, true, 750.0);
-            }
-            "matchup-[%" => {
-                find_unmatched(ctx, false, false, 750.0);
-            }
-            "matchup-z%" => {
-                jump_inside(ctx, false);
-            }
-            _ => {}
-        }
-        return;
+/// Resolve operator motions directly, with the original count, register and
+/// forced motion type still available from Neovim.
+pub fn op_motion(ctx: &Ctx, plug: &str) -> bool {
+    match plug {
+        "matchup-%" => find_matching_pair(ctx, true, true),
+        "matchup-g%" => find_matching_pair(ctx, true, false),
+        "matchup-]%" => find_unmatched(ctx, true, true, 750.0),
+        "matchup-[%" => find_unmatched(ctx, true, false, 750.0),
+        "matchup-z%" => jump_inside(ctx, true),
+        _ => false,
     }
-
-    let force = motion_force();
-    let operator: String = crate::nvimrs::get_vvar_as("operator").unwrap_or_default();
-    *ctx.state.op_operator.borrow_mut() = operator;
-
-    let wise = if force.is_empty() {
-        "v"
-    } else {
-        force.as_str()
-    };
-    let count: i64 = crate::nvimrs::get_vvar_as("count").unwrap_or(0);
-    ctx.state.in_op.set(true);
-    // args passed directly to the shim (no g: global state)
-    let _ = crate::nvimrs::call_fn_as::<i64>(
-        "matchup#rs#op_exec",
-        &Array::from_iter([Object::from(wise), Object::from(count), Object::from(plug)]),
-    );
-    ctx.state.in_op.set(false);
-    *ctx.state.op_operator.borrow_mut() = String::new();
-}
-
-/// Register a motion mapping backed by a native Rust callback (a real LuaRef
-/// via `nvim_set_keymap`), replacing the old `<cmd>lua …<cr>` string rhs.
-/// `factory` is called once per lhs - the `<Plug>` and, when it is free, the
-/// default lhs - because each mapping needs its own LuaRef.
-fn map_cb<F, B>(mode_s: &str, plug_suffix: &str, default_lhs: Option<&str>, desc: &str, factory: F)
-where
-    F: Fn() -> B,
-    B: Fn() + 'static,
-{
-    let plug = format!("<Plug>(matchup-{plug_suffix})");
-    crate::nvimrs::set_keymap_cb(mode_s, &plug, desc, factory());
-    if let Some(lhs) = default_lhs {
-        if lhs_free(lhs, mode_s) {
-            crate::nvimrs::set_keymap_cb(mode_s, lhs, desc, factory());
-        }
-    }
-}
-
-pub fn setup(state: &SharedState) {
-    let g = state.gopts();
-    if !g.motion_enabled || !g.mappings_enabled {
-        return;
-    }
-
-    // Each mapping is a native Rust callback (a real LuaRef via
-    // nvim_set_keymap), not a `<cmd>lua …<cr>` string. The closures capture an
-    // Rc<State> and call the same runners the exported Lua functions use.
-
-    // % (down) and g% (up): find_matching_pair.
-    for (suffix, down) in [("%", true), ("g%", false)] {
-        let s = Rc::clone(state);
-        map_cb(
-            "n",
-            suffix,
-            Some(suffix),
-            "matchup: to matching delimiter",
-            move || {
-                let s = Rc::clone(&s);
-                move || {
-                    crate::run_motion(&s, "motion_matching", |ctx| {
-                        find_matching_pair(ctx, false, down)
-                    })
-                }
-            },
-        );
-        let s = Rc::clone(state);
-        map_cb(
-            "x",
-            suffix,
-            Some(suffix),
-            "matchup: to matching delimiter",
-            move || {
-                let s = Rc::clone(&s);
-                move || {
-                    crate::run_motion(&s, "motion_matching", |ctx| {
-                        find_matching_pair(ctx, true, down)
-                    })
-                }
-            },
-        );
-        let s = Rc::clone(state);
-        let plug = format!("matchup-{suffix}");
-        map_cb(
-            "o",
-            suffix,
-            Some(suffix),
-            "matchup: operator-pending match",
-            move || {
-                let s = Rc::clone(&s);
-                let plug = plug.clone();
-                move || {
-                    crate::guard("op_motion", || {
-                        crate::with_ctx(&s, |ctx| op_motion(ctx, &plug))
-                    });
-                }
-            },
-        );
-    }
-
-    // ]% (down) and [% (up): find_unmatched.
-    for (suffix, down) in [("]%", true), ("[%", false)] {
-        let s = Rc::clone(state);
-        map_cb(
-            "n",
-            suffix,
-            Some(suffix),
-            "matchup: to unmatched delimiter",
-            move || {
-                let s = Rc::clone(&s);
-                move || {
-                    crate::run_motion(&s, "motion_unmatched", |ctx| {
-                        find_unmatched(ctx, false, down, 750.0)
-                    })
-                }
-            },
-        );
-        let s = Rc::clone(state);
-        map_cb(
-            "x",
-            suffix,
-            Some(suffix),
-            "matchup: to unmatched delimiter",
-            move || {
-                let s = Rc::clone(&s);
-                move || {
-                    crate::run_motion(&s, "motion_unmatched", |ctx| {
-                        find_unmatched(ctx, true, down, 750.0)
-                    })
-                }
-            },
-        );
-        let s = Rc::clone(state);
-        let plug = format!("matchup-{suffix}");
-        map_cb(
-            "o",
-            suffix,
-            Some(suffix),
-            "matchup: operator-pending unmatched",
-            move || {
-                let s = Rc::clone(&s);
-                let plug = plug.clone();
-                move || {
-                    crate::guard("op_motion", || {
-                        crate::with_ctx(&s, |ctx| op_motion(ctx, &plug))
-                    });
-                }
-            },
-        );
-    }
-
-    // z%: jump_inside.
-    let s = Rc::clone(state);
-    map_cb(
-        "n",
-        "z%",
-        Some("z%"),
-        "matchup: inside next block",
-        move || {
-            let s = Rc::clone(&s);
-            move || crate::run_motion(&s, "motion_jump_inside", |ctx| jump_inside(ctx, false))
-        },
-    );
-    let s = Rc::clone(state);
-    map_cb(
-        "x",
-        "z%",
-        Some("z%"),
-        "matchup: inside next block",
-        move || {
-            let s = Rc::clone(&s);
-            move || crate::run_motion(&s, "motion_jump_inside", |ctx| jump_inside(ctx, true))
-        },
-    );
-    let s = Rc::clone(state);
-    map_cb(
-        "o",
-        "z%",
-        Some("z%"),
-        "matchup: operator-pending inside",
-        move || {
-            let s = Rc::clone(&s);
-            move || {
-                crate::guard("op_motion", || {
-                    crate::with_ctx(&s, |ctx| op_motion(ctx, "matchup-z%"))
-                });
-            }
-        },
-    );
-
-    // Z% (<Plug> only, like the original): jump_inside_prev.
-    let s = Rc::clone(state);
-    map_cb(
-        "n",
-        "Z%",
-        None,
-        "matchup: inside previous block",
-        move || {
-            let s = Rc::clone(&s);
-            move || {
-                crate::run_motion(&s, "motion_jump_inside_prev", |ctx| {
-                    jump_inside_prev(ctx, false)
-                })
-            }
-        },
-    );
-
-    // insert-mode <c-g>%: insert_mode.
-    let s = Rc::clone(state);
-    map_cb(
-        "i",
-        "c_g%",
-        Some("<c-g>%"),
-        "matchup: to match (insert mode)",
-        move || {
-            let s = Rc::clone(&s);
-            move || {
-                crate::guard("motion_insert", || {
-                    crate::with_ctx(&s, |ctx| insert_mode(ctx))
-                });
-            }
-        },
-    );
 }

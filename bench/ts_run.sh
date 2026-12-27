@@ -4,12 +4,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO=$(pwd)
-ORIG=${ORIG:-/mnt/data/repos/vim-matchup}
-SITE=${SITE:-/mnt/data/local/share/nvim/site}
+ORIG=${ORIG:-$HOME/repos/vim-matchup}
+SITE=${SITE:-${XDG_DATA_HOME:-$HOME/.local/share}/nvim/site}
 FILES=${FILES:-"nested_vim_10k.vim nested_lua_10k.lua nested_c_10k.c"}
 ITERS=${ITERS:-15}
 OUTDIR=${OUTDIR:-/tmp/tsbench}
 mkdir -p "$OUTDIR"
+results=()
 
 for f in $FILES; do
   for e in rs orig; do
@@ -18,6 +19,7 @@ for f in $FILES; do
     else
       RTP="$ORIG,$ORIG/after,$SITE"
     fi
+    results+=("$OUTDIR/${e}_${f}.json")
     echo "== $e / $f =="
     timeout 900 nvim --headless --clean -u NONE \
       --cmd "set noswapfile" \
@@ -34,4 +36,4 @@ for f in $FILES; do
 done
 
 echo "== aggregate =="
-python3 bench/ts_aggregate.py "$OUTDIR"
+python3 -B bench/ts_aggregate.py "$OUTDIR" "${results[@]}"

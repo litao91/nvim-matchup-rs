@@ -2,7 +2,7 @@
 name = "nvim-matchup-rs"
 version = "0.1.0"
 edition = "2021"
-description = "Rust rewrite of vim-matchup's classic delimiter-matching engine for Neovim, built on nvim-oxi"
+description = "Native delimiter matching, navigation and highlighting for Neovim with classic and Tree-sitter engines"
 license = "MIT"
 
 [lib]
@@ -13,13 +13,20 @@ crate-type = ["cdylib", "rlib"]
 nvim-oxi = { version = "0.6.0", features = ["neovim-0-11"] }
 fancy-regex = "0.20"
 regex = "1"
+memchr = "2"
 once_cell = "1"
 tree-sitter = "0.27"
 tree-sitter-language = "0.1"
 libloading = "0.9"
 sha2 = "0.11"
+mlua = { version = "0.11", features = ["luajit", "module"] }
 
 [profile.release]
 lto = true
 opt-level = 3
 codegen-units = 1
+
+[[example]]
+name = "headless"
+path = "tests/headless/driver.rs"
+crate-type = ["cdylib"]

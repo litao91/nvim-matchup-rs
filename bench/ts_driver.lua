@@ -18,14 +18,13 @@ local positions = vim.fn.json_decode(
   vim.fn.join(vim.fn.readfile(files_dir .. '/positions.json'), "\n"))[fname]
 
 vim.g.matchup_matchparen_offscreen = {}
-vim.g.matchup_treesitter_enabled = vim.g.matchup_treesitter_enabled or true
+vim.g.matchup_treesitter_enabled = true
 
 local api = {}
 if engine == 'rs' then
   local m = require('matchup_rs')
-  local tsv = vim.g.matchup_treesitter_enabled
   m.setup({
-    treesitter = { enable = (tsv == true or tsv == 1) },
+    treesitter = { enable = true, max_lines = 0 },
     matchparen = { offscreen = false },
   })
   api.current = function()
@@ -36,12 +35,13 @@ if engine == 'rs' then
     local c = vim.api.nvim_win_get_cursor(0)
     return m.get_matching_at(c[1], c[2] + 1, false)
   end
+  api.is_ts = function(d) return d and d.set < 0 end
   api.highlight = function() m.highlight(true) end
 else
   vim.api.nvim_exec([[
     function! TsCur() abort
       call matchup#perf#timeout_start(100000000)
-      return empty(matchup#delim#get_current('all', 'both_all', {})) ? 0 : 1
+      return has_key(matchup#delim#get_current('all', 'both_all', {}), '_id')
     endfunction
     function! TsMat() abort
       call matchup#perf#timeout_start(100000000)
@@ -51,7 +51,8 @@ else
       return 1
     endfunction
   ]], false)
-  api.current = function() vim.fn.TsCur() end
+  api.current = function() return vim.fn.TsCur() end
+  api.is_ts = function(d) return d == 1 end
   api.matching = function() vim.fn.TsMat() end
   api.highlight = function() vim.fn['matchup#matchparen#update']() end
 end
@@ -87,13 +88,15 @@ local function run_op(opname, before, fn)
   print(string.format('  %-14s median %9.3f ms  p95 %9.3f ms', opname, s.median, s.p95))
 end
 
-vim.defer_fn(function()
+local function run()
   print(engine .. ': ' .. fname)
-  vim.cmd('edit ' .. files_dir .. '/' .. fname)
+  vim.cmd('edit ' .. vim.fn.fnameescape(files_dir .. '/' .. fname))
+  set_pos(positions.middle)
 
   local t0 = vim.uv.hrtime()
-  api.current()
+  local current = api.current()
   local cold_ms = (vim.uv.hrtime() - t0) / 1e6
+  assert(api.is_ts(current), 'no Tree-sitter delimiter at the benchmark position in ' .. fname)
   print(string.format('  cold first call (incl. parse): %.3f ms', cold_ms))
 
   run_op('ts_current', function() set_pos(positions.middle) end, api.current)
@@ -105,5 +108,10 @@ vim.defer_fn(function()
   vim.fn.writefile({ vim.json.encode({
     engine = engine, file = fname, cold_ms = cold_ms, results = results,
   }) }, out_path)
-  vim.cmd('qa!')
+end
+
+vim.defer_fn(function()
+  local ok, err = xpcall(run, debug.traceback)
+  if not ok then print(err) end
+  vim.cmd(ok and 'qa!' or 'cq!')
 end, 200)

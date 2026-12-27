@@ -1,116 +1,25 @@
 //! The classic matching engine: get_delim, get_matching, get_surrounding.
 //! Port of vim-matchup's autoload/matchup/delim.vim, replacing vim's
 //! cursor-moving searchpos/searchpairpos loops with direct scans over
-//! buffer text fetched once per operation.
+//! buffer text shared across operations on the same revision.
 
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
-use fancy_regex::Regex;
+use fancy_regex::{Regex, RegexInput};
 use nvim_oxi::api::{Buffer, Window as NvimWindow};
-use nvim_oxi::{Array, Object};
 
-use crate::skip::{in_synstack, skip_at, MidSkip};
-use crate::state::{BufCompiled, GOpts, SharedRegex, State, Union};
+use crate::skip::{skip_at, MidSkip, SkipKind};
+use crate::state::{
+    ensure_buf, BufCompiled, GOpts, PrefixChecks, SharedRegex, State, TsWords, Union,
+};
 use crate::types::*;
 use crate::vimregex::{fill_backrefs_vim, Opts};
 use crate::words::{process_hlend, remove_capture_groups, Side, SideQuery};
 
-// ---------------------------------------------------------------------------
-// Buffer lines
-// ---------------------------------------------------------------------------
-
-/// Buffer text fetched once per operation. Columns are byte offsets.
-pub struct Lines {
-    /// 0-based index of the first held line.
-    pub start0: usize,
-    pub lines: Vec<String>,
-    /// Total number of lines in the buffer.
-    pub total: usize,
-}
-
-/// Buffers up to this size are fetched in full; larger buffers use a
-/// window around the cursor.
-const FULL_FETCH_LIMIT: usize = 20_000;
-
-impl Lines {
-    pub fn fetch(buf: &Buffer, from1: usize, to1: usize) -> Lines {
-        let total = buf.line_count().unwrap_or(0);
-        let s = from1.saturating_sub(1).min(total);
-        let e = to1.min(total).max(s);
-        let lines = buf
-            .get_lines(s..e, false)
-            .map(|it| {
-                it.map(|x| x.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        Lines {
-            start0: s,
-            lines,
-            total,
-        }
-    }
-
-    pub fn get1(&self, lnum: usize) -> Option<&str> {
-        let i = lnum.checked_sub(self.start0 + 1)?;
-        self.lines.get(i).map(|s| s.as_str())
-    }
-
-    pub fn max_lnum(&self) -> usize {
-        self.start0 + self.lines.len()
-    }
-}
-
-/// A cached buffer-lines snapshot, keyed by `(bufnr, changedtick, window)`.
-/// Held in `State.snapshot` (a single slot) so repeated ops on an unchanged
-/// buffer - highlight on every `CursorMoved`, or a motion right after - reuse
-/// one fetch instead of re-copying the whole buffer each call.
-pub struct Snap {
-    pub bufnr: i32,
-    pub tick: u32,
-    pub from1: usize,
-    pub to1: usize,
-    pub lines: Rc<Lines>,
-}
-
-/// Fetch (or reuse) the line snapshot for `buf`. Mirrors the old
-/// `Lines::fetch_for_cursor` policy exactly: the full buffer when
-/// `total <= FULL_FETCH_LIMIT`, else a `+/-margin` window around the cursor.
-/// The window range is part of the cache key, so a cursor move only re-fetches
-/// for windowed (>20k) buffers; for the common full-fetch case the snapshot is
-/// cursor-independent and is reused across cursor moves until the text changes
-/// (`changedtick`). A failed fetch is never cached, so it self-heals next op.
-pub fn snapshot_for(state: &State, buf: &Buffer, win: &NvimWindow, margin: usize) -> Rc<Lines> {
-    let total = buf.line_count().unwrap_or(0);
-    let tick = buf.get_changedtick().unwrap_or(0);
-    let bufnr = buf.handle();
-    let (from1, to1) = if total <= FULL_FETCH_LIMIT {
-        (1, total)
-    } else {
-        let cursor = win.get_cursor().map(|(r, _)| r).unwrap_or(1);
-        (cursor.saturating_sub(margin).max(1), cursor + margin)
-    };
-    {
-        let cache = state.snapshot.borrow();
-        if let Some(snap) = cache.as_ref() {
-            if snap.bufnr == bufnr && snap.tick == tick && snap.from1 == from1 && snap.to1 == to1 {
-                return Rc::clone(&snap.lines);
-            }
-        }
-    }
-    let lines = Rc::new(Lines::fetch(buf, from1, to1));
-    if !(total > 0 && lines.lines.is_empty()) {
-        *state.snapshot.borrow_mut() = Some(Snap {
-            bufnr,
-            tick,
-            from1,
-            to1,
-            lines: Rc::clone(&lines),
-        });
-    }
-    lines
-}
+pub use crate::lines::Lines;
 
 fn bound_up(line: &str, mut p: usize) -> usize {
     while p < line.len() && !line.is_char_boundary(p) {
@@ -136,59 +45,116 @@ fn next_pos(line: &str, s: usize) -> Option<usize> {
 
 pub struct Ctx<'a> {
     pub state: &'a State,
-    pub bc: &'a BufCompiled,
+    patterns: OnceCell<Rc<BufCompiled>>,
+    // An expression can call into the plugin again with its own time budget.
+    deadline: Cell<Option<Instant>>,
+    stale: Cell<bool>,
     pub buf: Buffer,
     pub win: NvimWindow,
     pub gopts: &'a GOpts,
     pub lines: Rc<Lines>,
     pub mode: String,
     pub synmaxcol: i64,
-    /// Whether vim syntax highlighting is loaded (`g:syntax_on`); when
-    /// false every synID() is 0 and syntax-based skips are constant.
+    /// Actual syntax items in the current window, including manual :syntax
+    /// definitions even when the global syntax loader is disabled.
     pub syntax_on: bool,
-    /// Treesitter language for this buffer when the TS engine is active.
-    pub ts_lang: Option<String>,
+    // Only enclosing searches revisit candidates across multiple scans.
+    // Syntax state can change independently of changedtick between calls.
+    syntax_skips: OnceCell<RefCell<HashMap<Pos, bool>>>,
+    tree: OnceCell<Option<Rc<crate::treesitter::BufTree>>>,
 }
 
 impl<'a> Ctx<'a> {
     pub fn new(
         state: &'a State,
-        bc: &'a BufCompiled,
         buf: Buffer,
         win: NvimWindow,
         gopts: &'a GOpts,
+        lines: Rc<Lines>,
     ) -> Ctx<'a> {
-        // Line snapshot, cached per (changedtick, window) in State; the margin
-        // only matters for >FULL_FETCH_LIMIT buffers, where the fetch is
-        // windowed around the cursor.
-        let margin = gopts.delim_stopline.max(gopts.matchparen_stopline) + 100;
-        let lines = snapshot_for(state, &buf, &win, margin);
-        let mode: String =
-            crate::nvimrs::get_mode_full().unwrap_or_else(|| "n".to_string());
+        let mode: String = crate::nvimrs::get_mode_full().unwrap_or_else(|| "n".to_string());
         let synmaxcol: i64 =
             crate::nvimrs::get_option_as("synmaxcol", buf.handle(), 0).unwrap_or(0);
-        let syntax_on: i64 = if crate::nvimrs::get_var_as::<Object>("syntax_on").is_some() {
-            1
-        } else {
-            0
-        };
-        let ts_lang = if gopts.ts_enabled {
-            crate::treesitter::active_lang(state, gopts, &buf)
-        } else {
-            None
-        };
+        let syntax_on = crate::nvimrs::has_syntax();
         Ctx {
             state,
-            bc,
+            patterns: OnceCell::new(),
+            deadline: Cell::new(None),
+            stale: Cell::new(false),
             buf,
             win,
             gopts,
             lines,
             mode,
             synmaxcol,
-            syntax_on: syntax_on != 0,
-            ts_lang,
+            syntax_on,
+            syntax_skips: OnceCell::new(),
+            tree: OnceCell::new(),
         }
+    }
+
+    pub fn timeout_start(&self, ms: f64) {
+        let deadline = if ms == 0.0 {
+            None
+        } else {
+            std::time::Duration::try_from_secs_f64(ms.max(0.0) / 1000.0)
+                .ok()
+                .and_then(|budget| Instant::now().checked_add(budget))
+        };
+        self.deadline.set(deadline);
+    }
+
+    /// User expressions can edit the buffer or switch windows. Invalidate
+    /// the whole operation, including candidates already found in this block.
+    pub(crate) fn revalidate(&self) {
+        if self.buf.get_changedtick().ok() != Some(self.lines.tick)
+            || nvim_oxi::api::get_current_buf().handle() != self.buf.handle()
+            || nvim_oxi::api::get_current_win().handle() != self.win.handle()
+        {
+            self.stale.set(true);
+        }
+    }
+
+    pub(crate) fn stale(&self) -> bool {
+        self.stale.get()
+    }
+
+    /// An absolute deadline avoids two clock reads and rounding drift per hit.
+    pub fn cancelled(&self) -> bool {
+        self.stale()
+            || self
+                .deadline
+                .get()
+                .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// Resolve the engine once per operation, including the result of
+    /// parsing. The presence of a parser alone does not guarantee a tree.
+    pub(crate) fn tree(&self) -> Option<&crate::treesitter::BufTree> {
+        self.tree
+            .get_or_init(|| {
+                let lang = crate::treesitter::active_lang(
+                    self.state,
+                    self.gopts,
+                    &self.buf,
+                    self.lines.total,
+                )?;
+                crate::treesitter::ensure_tree(self.state, &self.lines, &lang)
+            })
+            .as_deref()
+    }
+
+    /// A successful Tree-sitter current lookup needs no classic patterns.
+    /// On a failed parse keep the full match_words even on the first call.
+    pub(crate) fn compiled(&self) -> &BufCompiled {
+        self.patterns.get_or_init(|| {
+            let words = match self.tree() {
+                None => TsWords::None,
+                Some(_) if self.gopts.ts_include_match_words => TsWords::Filter,
+                Some(_) => TsWords::NoWords,
+            };
+            ensure_buf(self, words)
+        })
     }
 
     pub fn cursor(&self) -> Option<Pos> {
@@ -197,14 +163,38 @@ impl<'a> Ctx<'a> {
         Some(Pos::new(r, c + 1))
     }
 
+    fn skip_at(&self, line: &str, lnum: usize, cnum: usize) -> bool {
+        let evaluate = || {
+            let kind = &self.compiled().skip;
+            let skip = skip_at(self.state, kind, line, lnum, cnum, self.syntax_on);
+            if matches!(kind, SkipKind::Raw { .. }) {
+                self.revalidate();
+            }
+            skip
+        };
+        let Some(cache) = self.syntax_skips.get() else {
+            return evaluate();
+        };
+        let pos = Pos::new(lnum, cnum);
+        if let Some(&skip) = cache.borrow().get(&pos) {
+            return skip;
+        }
+        let skip = evaluate();
+        let mut cache = cache.borrow_mut();
+        if cache.len() < SYNTAX_CACHE_SIZE {
+            cache.insert(pos, skip);
+        }
+        skip
+    }
+
     pub fn mode_char(&self) -> char {
         self.mode.chars().next().unwrap_or('n')
     }
 
     fn translate_opts(&self, captures: bool) -> Opts {
         Opts {
-            word: self.bc.word.clone(),
-            ignorecase: self.bc.ignorecase,
+            word: self.compiled().word.clone(),
+            ignorecase: self.compiled().ignorecase,
             captures,
             scan: false,
         }
@@ -231,22 +221,48 @@ impl<'a> Ctx<'a> {
     }
 }
 
+#[derive(Clone)]
 pub struct CPat {
     pub main: String,
     pub re: SharedRegex,
-    pub checks: Vec<(SharedRegex, bool)>,
+    pub checks: PrefixChecks,
     /// Lookaround-free DFA pattern for scan loops (over-approximates
     /// positions; side_at verifies exactly). None when untranslatable.
     pub fast_main: Option<String>,
 }
 
 /// Scan-loop regex: the DFA variant when available, fancy otherwise.
-enum ScanRe<'a> {
-    Fast(&'a regex::Regex),
-    Fancy(&'a Regex),
+#[derive(Clone, Copy)]
+enum Scanner<F, E> {
+    Fast(F),
+    Fancy(E),
 }
 
-impl ScanRe<'_> {
+type ScanRe<'a> = Scanner<&'a regex::Regex, &'a Regex>;
+
+impl<'a> ScanRe<'a> {
+    fn hits(
+        self,
+        lnum: usize,
+        line: &'a str,
+        from: usize,
+        through: usize,
+    ) -> impl Iterator<Item = Hit> + 'a {
+        let mut pos = Some(bound_up(line, from));
+        std::iter::from_fn(move || {
+            let start = pos.take()?;
+            if start > through || start > line.len() {
+                return None;
+            }
+            let (start0, end0) = self.find_at(line, start)?;
+            if start0 > through {
+                return None;
+            }
+            pos = next_pos(line, start0);
+            Some(Hit { lnum, start0, end0 })
+        })
+    }
+
     fn find_at(&self, line: &str, pos: usize) -> Option<(usize, usize)> {
         match self {
             ScanRe::Fast(r) => r.find_at(line, pos).map(|m| (m.start(), m.end())),
@@ -257,6 +273,53 @@ impl ScanRe<'_> {
                 .map(|m| (m.start(), m.end())),
         }
     }
+}
+
+/// Search inclusive ranges of start bytes, nearest first. Each scanner still
+/// sees the complete line (overlap, lookaround and anchors must cross batch
+/// boundaries). Grow on sparse input, reusing a small buffer on dense input.
+fn reverse_find<T, I: Iterator<Item = Hit>>(
+    ctx: &Ctx,
+    reversed: &mut Vec<Hit>,
+    from: usize,
+    mut through: usize,
+    hits: impl Fn(usize, usize) -> I,
+    mut visit: impl FnMut(Hit) -> Option<T>,
+) -> Option<T> {
+    let mut span = 16usize;
+    while through >= from {
+        if ctx.cancelled() {
+            return None;
+        }
+        let start = through.saturating_sub(span - 1).max(from);
+        reversed.clear();
+        for h in hits(start, through) {
+            if ctx.cancelled() {
+                return None;
+            }
+            reversed.push(h);
+        }
+        for &h in reversed.iter().rev() {
+            if ctx.cancelled() {
+                return None;
+            }
+            if let Some(result) = visit(h) {
+                return Some(result);
+            }
+        }
+        if start == from {
+            break;
+        }
+        if reversed.len() < 16 {
+            span = span.saturating_mul(4);
+        }
+        through = start - 1;
+    }
+    None
+}
+
+fn anchored(line: &str, start0: usize) -> RegexInput<'_, str> {
+    RegexInput::new(line).from_pos(start0).anchored(true)
 }
 
 fn checks_ok(checks: &[(SharedRegex, bool)], line: &str, start0: usize) -> bool {
@@ -308,6 +371,23 @@ impl GetDelimOpts {
             at: None,
         }
     }
+
+    /// Insert mode points between characters. Test the preceding byte,
+    /// including the last byte of a multibyte delimiter. Visual mode can
+    /// place the cursor one byte past the end of the line.
+    pub(crate) fn cursor_byte(&self, ctx: &Ctx, cur: Pos) -> Option<usize> {
+        let mut col = cur.cnum.saturating_sub(1);
+        if self.direction != Direction::Current {
+            return Some(col);
+        }
+        if self.insertmode {
+            col = col.checked_sub(1)?;
+        }
+        if is_visual_mode(&ctx.mode) && col >= ctx.lines.get1(cur.lnum)?.len() {
+            col = col.saturating_sub(1);
+        }
+        Some(col)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -344,19 +424,20 @@ fn is_visual_mode(mode: &str) -> bool {
 
 /// Port of s:get_delim (delim.vim:324).
 pub fn get_delim(ctx: &Ctx, opts: &GetDelimOpts) -> Option<Delim> {
-    if ctx.bc.sets.is_empty() {
+    classic_delim(ctx, opts, None)
+}
+
+fn classic_delim(ctx: &Ctx, opts: &GetDelimOpts, nearest: Option<Pos>) -> Option<Delim> {
+    if ctx.compiled().sets.is_empty() || ctx.stale() {
         return None;
     }
     // async events pending (delim.vim:363)
-    if crate::nvimrs::call_fn_as::<String>("state", &Array::from_iter([Object::from("a")]))
-        .map(|s| !s.is_empty())
-        .unwrap_or(false)
-    {
+    if crate::nvimrs::state_busy() {
         return None;
     }
-    ctx.state.perf.tic("s:get_delim");
+    let timer = ctx.state.perf.tic("s:get_delim");
 
-    let union = ctx.bc.unions.get(&opts.side)?;
+    let union = ctx.compiled().unions.get(&opts.side)?;
     if union.empty {
         return None;
     }
@@ -365,19 +446,11 @@ pub fn get_delim(ctx: &Ctx, opts: &GetDelimOpts) -> Option<Delim> {
         Some(p) => p,
         None => ctx.cursor()?,
     };
-    let raw0 = cur.cnum.saturating_sub(1);
-    let mut cursorpos = cur.cnum; // 1-based, adjusted
-    if cursorpos > 1 && opts.insertmode {
-        cursorpos -= 1;
+    if cur.lnum == 0 || cur.lnum > ctx.lines.total {
+        return None;
     }
-    let visual_eol = {
-        let line_len = ctx.lines.get1(cur.lnum).map(|l| l.len()).unwrap_or(0);
-        cursorpos > line_len && is_visual_mode(&ctx.mode)
-    };
-    if visual_eol {
-        cursorpos -= 1;
-    }
-    let cur0 = cursorpos.saturating_sub(1);
+    let cur0 = opts.cursor_byte(ctx, cur)?;
+    let cursorpos = cur0 + 1;
 
     let stopline = if opts.stopline > 0 {
         opts.stopline
@@ -385,161 +458,72 @@ pub fn get_delim(ctx: &Ctx, opts: &GetDelimOpts) -> Option<Delim> {
         ctx.gopts.delim_stopline
     };
 
+    // A classic candidate beyond the nearest Tree-sitter hit cannot win.
+    let stopline = nearest.map_or(stopline, |p| stopline.min(cur.lnum.abs_diff(p.lnum)));
+
     // check_skip determination (delim.vim:387-400)
-    let cursor_skip = {
-        let line = ctx.lines.get1(cur.lnum).unwrap_or("");
-        skip_at(
-            ctx.state,
-            &ctx.bc.skip,
-            line,
-            cur.lnum,
-            cursorpos.min(line.len().max(1)),
-            ctx.syntax_on,
-        )
-    };
+    let line = ctx.lines.get1(cur.lnum)?;
+    let cursor_skip = || ctx.skip_at(line, cur.lnum, cursorpos.min(line.len().max(1)));
     let noskips = ctx.gopts.delim_noskips;
-    let check_skip = opts.check_skip.unwrap_or(match opts.direction {
-        Direction::Current => {
-            noskips >= 2
-                || (noskips >= 1 && char_not_punct(ctx.lines.get1(cur.lnum).unwrap_or(""), cur0))
-        }
-        _ => !cursor_skip || noskips >= 2,
+    let check_skip = opts.check_skip.unwrap_or_else(|| match opts.direction {
+        Direction::Current => noskips >= 2 || (noskips >= 1 && char_not_punct(line, cur0)),
+        _ => noskips >= 2 || !cursor_skip(),
     });
-    if opts.direction == Direction::Current && check_skip && cursor_skip {
+    if opts.direction == Direction::Current && check_skip && cursor_skip() {
         return None;
     }
 
-    ctx.state.perf.toc("s:get_delim", "setup");
+    timer.toc("setup");
 
-    // ---- first pass: locate the match and classify it ----
-    // Next/Prev scan with the lookaround-free DFA union plus the exotic
-    // fancy union: the DFA over-approximates match positions, and a hit
-    // that no word claims (obligations, word boundaries) is a position
-    // vim's engine would not have stopped at, so the scan continues. A
-    // claimed hit that the parser rejects (syn requirement, \ze extent)
-    // mirrors vim's empty parser result: get_delim fails without retry.
-    // Current keeps the exact fancy union: its contains-filter depends on
-    // true match extents.
-    let mut line_hits: Vec<Hit> = Vec::new();
-    let found: Option<(Hit, Delim)> = match opts.direction {
+    // Keep the complete line available to anchors, lookaround and overlapping
+    // matches. Only the start position is bounded by the cursor.
+    let found = match opts.direction {
         Direction::Current => {
-            let ure = match union.re.as_ref() {
-                Some(r) => r,
-                None => return None,
-            };
-            let line = ctx.lines.get1(cur.lnum)?;
-            let mut cont: Vec<Hit> = Vec::new();
-            let mut pos = 0usize;
-            loop {
-                let m = match ure.find_from_pos(line, pos) {
-                    Ok(Some(m)) => m,
-                    _ => break,
-                };
-                let (s, e) = (m.start(), m.end());
-                let contains = if opts.insertmode {
-                    s < raw0 && e > cur0
-                } else {
-                    s <= raw0 && e > cur0
-                };
-                if contains {
-                    cont.push(Hit {
-                        lnum: cur.lnum,
-                        start0: s,
-                        end0: e,
-                    });
+            if let Some(bytes) = &union.punctuation {
+                let b = *line.as_bytes().get(cur0)?;
+                if !bytes.contains(b) {
+                    return None;
                 }
-                match next_pos(line, s) {
-                    Some(p) => pos = p,
-                    None => break,
-                }
-            }
-            let mut out = None;
-            for h in cont.iter().rev() {
-                match classify(ctx, line, *h, opts, cur0) {
-                    Classify::Claimed(d) => {
-                        out = Some((*h, d));
-                        break;
-                    }
-                    Classify::Rejected => return None,
-                    Classify::Unclaimed => continue,
-                }
-            }
-            out
-        }
-        Direction::Next => {
-            let end_lnum = (cur.lnum + stopline).min(ctx.lines.max_lnum());
-            let mut out = None;
-            'outer: for lnum in cur.lnum..=end_lnum {
-                let line = match ctx.lines.get1(lnum) {
-                    Some(l) => l,
-                    None => break,
+                let h = Hit {
+                    lnum: cur.lnum,
+                    start0: cur0,
+                    end0: cur0 + 1,
                 };
-                let from0 = if lnum == cur.lnum { raw0 } else { 0 };
-                union_line_hits(union, lnum, line, from0, &mut line_hits);
-                for &h in line_hits.iter() {
-                    // classify before the skip check: the DFA union
-                    // over-approximates, and only positions a word actually
-                    // claims correspond to matches vim's searchpos would
-                    // stop at (and thus skip-check)
-                    match classify(ctx, line, h, opts, cur0) {
-                        Classify::Claimed(d) => {
-                            if reject_by_skip(ctx, h, line, check_skip, true) {
-                                continue;
-                            }
-                            out = Some((h, d));
-                            break 'outer;
-                        }
-                        Classify::Rejected => {
-                            if reject_by_skip(ctx, h, line, check_skip, true) {
-                                continue;
-                            }
+                match classify(ctx, line, h, opts, cur0) {
+                    Classify::Claimed(d) => Some((h, d)),
+                    _ => None,
+                }
+            } else {
+                let re = ScanRe::Fancy(union.re.as_ref()?);
+                let from = union
+                    .max_bytes
+                    .map_or(0, |width| cursorpos.saturating_sub(width));
+                reverse_find(
+                    ctx,
+                    &mut Vec::new(),
+                    from,
+                    cur0.min(line.len()),
+                    |a, b| re.hits(cur.lnum, line, a, b),
+                    |h| {
+                        if h.end0 <= cur0 {
                             return None;
                         }
-                        Classify::Unclaimed => {}
-                    }
-                }
-            }
-            out
-        }
-        Direction::Prev => {
-            let start_lnum = cur.lnum.saturating_sub(stopline).max(1);
-            let mut out = None;
-            'outer: for lnum in (start_lnum..=cur.lnum).rev() {
-                let line = match ctx.lines.get1(lnum) {
-                    Some(l) => l,
-                    None => continue,
-                };
-                union_line_hits(union, lnum, line, 0, &mut line_hits);
-                if lnum == cur.lnum {
-                    line_hits.retain(|h| h.start0 <= raw0);
-                }
-                for h in line_hits.iter().rev().copied() {
-                    match classify(ctx, line, h, opts, cur0) {
-                        Classify::Claimed(d) => {
-                            if reject_by_skip(ctx, h, line, check_skip, false) {
-                                continue;
-                            }
-                            out = Some((h, d));
-                            break 'outer;
+                        match classify(ctx, line, h, opts, cur0) {
+                            Classify::Claimed(d) => Some(Some((h, d))),
+                            Classify::Rejected => Some(None),
+                            Classify::Unclaimed => None,
                         }
-                        Classify::Rejected => {
-                            if reject_by_skip(ctx, h, line, check_skip, false) {
-                                continue;
-                            }
-                            return None;
-                        }
-                        Classify::Unclaimed => continue,
-                    }
-                }
+                    },
+                )?
             }
-            out
         }
+        Direction::Next | Direction::Prev => find_near(ctx, opts, union, cur, stopline, check_skip),
     };
 
-    ctx.state.perf.toc("s:get_delim", "first_pass");
+    timer.toc("first_pass");
 
     let (hit, delim) = found?;
-    if ctx.state.perf.timeout_check() {
+    if ctx.cancelled() {
         return None;
     }
     let line = ctx.lines.get1(hit.lnum)?;
@@ -547,17 +531,13 @@ pub fn get_delim(ctx: &Ctx, opts: &GetDelimOpts) -> Option<Delim> {
     // skip state recorded on the delim (delim.vim:486-496)
     let mut skip_state = false;
     if !check_skip && (ctx.synmaxcol == 0 || hit.cnum() as i64 <= ctx.synmaxcol) {
-        skip_state = skip_at(
-            ctx.state,
-            &ctx.bc.skip,
-            line,
-            hit.lnum,
-            hit.cnum(),
-            ctx.syntax_on,
-        );
+        skip_state = ctx.skip_at(line, hit.lnum, hit.cnum());
     }
 
-    ctx.state.perf.toc("s:get_delim", "got_results");
+    timer.toc("got_results");
+    if ctx.stale() {
+        return None;
+    }
     Some(Delim {
         skip: skip_state,
         ..delim
@@ -569,17 +549,25 @@ pub fn get_delim(ctx: &Ctx, opts: &GetDelimOpts) -> Option<Delim> {
 /// original returns the first non-empty engine result, treesitter first);
 /// next/prev: the position closest to the cursor in the scan direction.
 pub fn get_delim_multi(ctx: &Ctx, opts: &GetDelimOpts) -> Option<Delim> {
-    let ts = ctx.ts_lang.as_ref().and_then(|lang| {
-        crate::treesitter::get_delim(ctx.state, ctx.gopts, &ctx.buf, ctx.buf.handle(), lang, opts)
-    });
+    if ctx.cancelled() {
+        return None;
+    }
+    let ts = crate::treesitter::get_delim(ctx, opts);
     match opts.direction {
         Direction::Current => ts.or_else(|| get_delim(ctx, opts)),
         direction => {
-            let classic = get_delim(ctx, opts);
+            let nearest = ts.as_ref().map(Delim::pos);
+            if nearest.is_some() && nearest == opts.at.or_else(|| ctx.cursor()) {
+                return ts;
+            }
+            let classic = classic_delim(ctx, opts, nearest);
+            if ctx.cancelled() {
+                return None;
+            }
             match (ts, classic) {
                 (Some(t), Some(c)) => {
-                    let tv = Pos::new(t.lnum, t.cnum).val();
-                    let cv = Pos::new(c.lnum, c.cnum).val();
+                    let tv = t.pos();
+                    let cv = c.pos();
                     let take_ts = if direction == Direction::Next {
                         tv <= cv
                     } else {
@@ -601,14 +589,7 @@ fn reject_by_skip(ctx: &Ctx, h: Hit, line: &str, check_skip: bool, forward: bool
     if !should_check {
         return false;
     }
-    if !skip_at(
-        ctx.state,
-        &ctx.bc.skip,
-        line,
-        h.lnum,
-        h.cnum(),
-        ctx.syntax_on,
-    ) {
+    if !ctx.skip_at(line, h.lnum, h.cnum()) {
         return false;
     }
     // at buffer edges, accept anyway (delim.vim:448-449)
@@ -643,7 +624,8 @@ enum Classify {
 }
 
 fn classify(ctx: &Ctx, line: &str, hit: Hit, opts: &GetDelimOpts, cur0: usize) -> Classify {
-    let dispatch = match ctx.bc.dispatch.get(&opts.side) {
+    let bc = ctx.compiled();
+    let dispatch = match bc.dispatch.get(&opts.side) {
         Some(d) => d,
         None => return Classify::Unclaimed,
     };
@@ -659,40 +641,16 @@ fn classify(ctx: &Ctx, line: &str, hit: Hit, opts: &GetDelimOpts, cur0: usize) -
         let si = wref.set;
         let side = wref.side;
         let mid_id = wref.mid_id;
-        let cset = &ctx.bc.sets[si];
-        let lset = &ctx.bc.lists.sets[si];
+        let cset = &bc.sets[si];
+        let lset = &bc.lists.sets[si];
         let cw = match cset.word(side, mid_id) {
             Some(w) => w,
             None => continue,
         };
-        if cw.classify.is_none() {
+        let Some((re, checks)) = cw.classifier(opts.highlighting) else {
             continue;
-        }
-        let extra_idx = match side {
-            Side::Open => 0,
-            Side::Mid => mid_id,
-            Side::Close => lset.regextwo.extra_list.len().saturating_sub(1),
         };
-        let extra = lset.regextwo.extra_list.get(extra_idx);
-        let has_hlend = extra.map(|e| e.contains_key("hlend")).unwrap_or(false);
-        let use_hlend = has_hlend && opts.highlighting;
-
-        let (re, checks) = if use_hlend {
-            (
-                cw.hlend_classify.as_ref().or(cw.classify.as_ref()),
-                if cw.hlend_classify.is_some() {
-                    &cw.hlend_checks
-                } else {
-                    &cw.checks
-                },
-            )
-        } else {
-            (cw.classify.as_ref(), &cw.checks)
-        };
-        let re = match re {
-            Some(r) => r,
-            None => continue,
-        };
+        let use_hlend = cw.has_hlend && opts.highlighting;
 
         // cheap obligation pre-filter: a positive prefix check cannot match
         // a line prefix that lacks its leading literal
@@ -704,25 +662,21 @@ fn classify(ctx: &Ctx, line: &str, hit: Hit, opts: &GetDelimOpts, cur0: usize) -
         if !lits.iter().all(|l| prefix.contains(l.as_str())) {
             continue;
         }
-        // cheap literal-prefix pre-filter: the anchored classify regex
-        // would otherwise scan to the end of the line before failing
+        // ASCII comparisons cannot rule out a Unicode case-folded match.
         if let Some((pref, ic)) = &cw.lit_prefix {
-            let end = hit.start0 + pref.len();
-            if end > line.len() || !line.is_char_boundary(end) {
-                continue;
-            }
-            let seg = &line[hit.start0..end];
-            let ok = if *ic {
-                seg.eq_ignore_ascii_case(pref)
+            let suffix = &line.as_bytes()[hit.start0..];
+            let seg = &suffix[..pref.len().min(suffix.len())];
+            let mismatch = if *ic {
+                pref.is_ascii() && seg.is_ascii() && !seg.eq_ignore_ascii_case(pref.as_bytes())
             } else {
-                seg == pref.as_str()
+                seg != pref.as_bytes()
             };
-            if !ok {
+            if mismatch {
                 continue;
             }
         }
 
-        let caps = match re.captures_from_pos(line, hit.start0) {
+        let caps = match re.captures_input(anchored(line, hit.start0)) {
             Ok(Some(c)) => c,
             _ => continue,
         };
@@ -745,16 +699,12 @@ fn classify(ctx: &Ctx, line: &str, hit: Hit, opts: &GetDelimOpts, cur0: usize) -
             continue;
         }
         // \g{syn;...} requirement (delim.vim:594-607)
-        if let Some(e) = extra {
-            if let Some(syn_arg) = e.get("syn") {
-                let (pat, offs) = match syn_arg.split_once(';') {
-                    Some((p, a)) => (p, a.parse::<usize>().unwrap_or(0)),
-                    None => (syn_arg.as_str(), 0),
-                };
-                if !in_synstack(pat, hit.lnum, hit.cnum() + offs, &ctx.bc.word) {
-                    continue;
-                }
-            }
+        if cw
+            .syntax
+            .as_ref()
+            .is_some_and(|syn| !syn.accepts(hit.lnum, hit.cnum()))
+        {
+            continue;
         }
 
         // build the delim
@@ -802,7 +752,7 @@ fn classify(ctx: &Ctx, line: &str, hit: Hit, opts: &GetDelimOpts, cur0: usize) -
             augment_unresolved,
             highlighting: opts.highlighting,
             match_index: 0,
-            ts_id: 0,
+            ts: None,
         });
     }
     if any_claimed {
@@ -820,17 +770,50 @@ fn sentinel() -> Vec<(String, usize, usize)> {
     vec![(String::new(), 0, 0)]
 }
 
-/// Determine which candidate pattern matches at (line, start0), trying
-/// candidates in order. Returns the candidate index.
-fn side_at(line: &str, start0: usize, cands: &[&CPat]) -> Option<usize> {
-    for (i, c) in cands.iter().enumerate() {
-        if let Ok(Some(m)) = c.re.find_from_pos(line, start0) {
-            if m.start() == start0 && checks_ok(&c.checks, line, start0) {
-                return Some(i);
-            }
+/// The exact patterns and their cheaper union have the same lifetime. Fixed
+/// patterns are prepared on first use per set. Substituted backreferences
+/// depend on the seed and must stay local to that search.
+pub(crate) struct ScanPlan {
+    words: Vec<CPat>,
+    scanner: Scanner<Rc<regex::Regex>, SharedRegex>,
+}
+
+impl ScanPlan {
+    fn new(ctx: &Ctx, words: Vec<CPat>) -> Option<Self> {
+        let union = |parts: Vec<&str>| format!("(?:{})", parts.join(")|(?:"));
+        let fast = words
+            .iter()
+            .map(|p| p.fast_main.as_deref())
+            .collect::<Option<Vec<_>>>()
+            .and_then(|parts| ctx.state.compile_fast(&union(parts)));
+        let scanner = if let Some(re) = fast {
+            Scanner::Fast(re)
+        } else {
+            let parts = words.iter().map(|p| p.main.as_str()).collect();
+            Scanner::Fancy(ctx.state.compile_fancy(&union(parts))?)
+        };
+        Some(Self { words, scanner })
+    }
+
+    fn scan_re(&self) -> ScanRe<'_> {
+        match &self.scanner {
+            Scanner::Fast(re) => ScanRe::Fast(re),
+            Scanner::Fancy(re) => ScanRe::Fancy(re),
         }
     }
-    None
+
+    /// Validate a union hit at the exact byte offset, retaining the whole
+    /// line as context for anchors and lookaround. Return side and true end.
+    fn side_at(&self, line: &str, start0: usize) -> Option<(usize, usize)> {
+        for (i, word) in self.words.iter().enumerate() {
+            if let Ok(Some(m)) = word.re.find_input(anchored(line, start0)) {
+                if m.start() == start0 && checks_ok(&word.checks, line, start0) {
+                    return Some((i, m.end()));
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Port of s:get_matching_delims (delim.vim:681). `delim` is mutated:
@@ -842,102 +825,93 @@ pub fn get_matching_raw(
     down: bool,
     stopline: usize,
 ) -> Vec<(String, usize, usize)> {
-    ctx.state.perf.tic("get_matching_delims");
+    let timer = ctx.state.perf.tic("get_matching_delims");
 
-    let lset = match ctx.bc.lists.sets.get(delim.set) {
+    let lset = match ctx.compiled().lists.sets.get(delim.set) {
         Some(s) => s,
         None => return sentinel(),
     };
-    let cset = &ctx.bc.sets[delim.set];
+    let cset = &ctx.compiled().sets[delim.set];
 
-    // pattern selection (delim.vim:690-717)
-    let (mut open_v, mut close_v) = (lset.regexone.open.clone(), lset.regexone.close.clone());
-    if !down && !delim.augment_str.is_empty() {
-        open_v = delim.augment_str.clone();
-    }
-    if down && delim.side == Side::Mid && !delim.augment_unresolved.is_empty() {
-        open_v = lset.regextwo.open.clone();
-        close_v = lset.regextwo.close.clone();
-    }
-    open_v = remove_capture_groups(&open_v);
-    close_v = remove_capture_groups(&close_v);
-    open_v = fill_backrefs_vim(&open_v, &delim.groups);
-    close_v = fill_backrefs_vim(&close_v, &delim.groups);
-
-    // midmap disambiguation (delim.vim:727-745)
+    let seed = delim.pos();
     let mid_skip = compute_mid_skip(ctx, delim);
     let invert = delim.skip;
-
-    if ctx.state.perf.timeout_check() {
-        return sentinel();
-    }
-
-    let open_p = match ctx.compile_pat(&open_v) {
-        Some(p) => p,
-        None => return sentinel(),
-    };
-    let close_p = match ctx.compile_pat(&close_v) {
-        Some(p) => p,
-        None => return sentinel(),
-    };
-    let same = open_v == close_v;
-
-    let skipfn = |lnum: usize, cnum: usize, line: &str| -> bool {
-        let base = || skip_at(ctx.state, &ctx.bc.skip, line, lnum, cnum, ctx.syntax_on) != invert;
-        match &mid_skip {
+    let skip = |lnum: usize, cnum: usize, line: &str| -> bool {
+        let base = || ctx.skip_at(line, lnum, cnum) != invert;
+        match mid_skip {
             Some(ms) => ms.eval(line, lnum, cnum, base),
             None => base(),
         }
     };
+    if let Some(pair) = cset.punctuation {
+        let check_skip = mid_skip.is_some()
+            || ctx.syntax_on
+            || match ctx.compiled().skip {
+                SkipKind::Default => invert,
+                SkipKind::Syn { empty, .. } => empty != invert,
+                _ => true,
+            };
+        let hit = scan_punctuation(ctx, seed, down, stopline, pair, &|l, c, text| {
+            check_skip && skip(l, c, text)
+        });
+        timer.toc("initial_pair");
+        return hit.map(|h| vec![h]).unwrap_or_else(sentinel);
+    }
 
-    // ---- phase 1: find the counterpart ----
-    let seed0 = delim.cnum.saturating_sub(1);
-    let comb1_fast = match (&open_p.fast_main, &close_p.fast_main) {
-        (Some(o), Some(c)) => ctx.state.compile_fast(&format!("(?:{o})|(?:{c})")),
-        _ => None,
-    };
-    // the fancy comb is only needed when the DFA variant is unavailable;
-    // compiling it is expensive, so build it lazily and cache by pattern
-    let comb1_fancy = if comb1_fast.is_none() {
-        let combined1 = format!("(?:{})|(?:{})", open_p.main, close_p.main);
-        match ctx.state.compile_fancy(&combined1) {
-            Some(r) => Some(r),
-            None => return sentinel(),
+    let fixed = lset.regextwo.need_grp.is_empty()
+        && delim.augment_str.is_empty()
+        && delim.augment_unresolved.is_empty();
+    let prepare_pair = || {
+        // Pattern selection (delim.vim:690-717).
+        let (mut open, mut close) = (&lset.regexone.open, &lset.regexone.close);
+        if !down && !delim.augment_str.is_empty() {
+            open = &delim.augment_str;
         }
+        if down && delim.side == Side::Mid && !delim.augment_unresolved.is_empty() {
+            open = &lset.regextwo.open;
+            close = &lset.regextwo.close;
+        }
+        let open = fill_backrefs_vim(&remove_capture_groups(open), &delim.groups);
+        let close = fill_backrefs_vim(&remove_capture_groups(close), &delim.groups);
+        let mut words = vec![ctx.compile_pat(&open)?];
+        if open != close {
+            words.push(ctx.compile_pat(&close)?);
+        }
+        ScanPlan::new(ctx, words)
+    };
+    let dynamic;
+    let plan = if fixed {
+        cset.pair_plan.get_or_init(prepare_pair)
     } else {
-        None
+        dynamic = prepare_pair();
+        &dynamic
     };
-    let scan1 = match (&comb1_fast, &comb1_fancy) {
-        (Some(f), _) => ScanRe::Fast(f),
-        (None, Some(r)) => ScanRe::Fancy(r),
-        (None, None) => return sentinel(),
-    };
-    let corr: Option<Hit> = if same {
-        // 'same' matches (delim.vim:763): plain next/prev occurrence,
-        // no skip evaluation, no depth counting.
-        let same_fast = open_p
-            .fast_main
-            .as_deref()
-            .and_then(|fm| ctx.state.compile_fast(fm));
-        let sr = match &same_fast {
-            Some(f) => ScanRe::Fast(f),
-            None => ScanRe::Fancy(&open_p.re),
+    let Some(plan) = plan else { return sentinel() };
+    let same = plan.words.len() == 1;
+    let mut depth = 0usize;
+    let corr = scan(ctx, plan.scan_re(), seed, down, stopline, |h, line| {
+        let Some((side, _)) = plan.side_at(line, h.start0) else {
+            return false;
         };
-        scan_same(ctx, &sr, delim.lnum, seed0, down, stopline)
-    } else {
-        scan_first(
-            ctx,
-            &scan1,
-            &[&open_p, &close_p],
-            delim.lnum,
-            seed0,
-            down,
-            stopline,
-            &skipfn,
-        )
-    };
+        if same {
+            // Identical sides have no nesting or skip evaluation, but still
+            // require exact word boundaries and prefix obligations.
+            return true;
+        }
+        if skip(h.lnum, h.cnum(), line) {
+            return false;
+        }
+        if (side == 0) == down {
+            depth += 1;
+        } else if depth == 0 {
+            return true;
+        } else {
+            depth -= 1;
+        }
+        false
+    });
 
-    ctx.state.perf.toc("get_matching_delims", "initial_pair");
+    timer.toc("initial_pair");
 
     let corr = match corr {
         Some(h) => h,
@@ -945,498 +919,364 @@ pub fn get_matching_raw(
     };
 
     // ---- re-match the counterpart for text + groups (delim.vim:778-807)
-    let extra_list = &lset.regextwo.extra_list;
-    let hlend_side_idx = if down {
-        extra_list.len().saturating_sub(1)
-    } else {
-        0
-    };
     let word = if down { &cset.close } else { &cset.open };
-    let use_hlend = word.has_hlend
-        && delim.highlighting
-        && extra_list
-            .get(hlend_side_idx)
-            .map(|e| e.contains_key("hlend"))
-            .unwrap_or(false);
-    let (re2, checks2) = if use_hlend && word.hlend_classify.is_some() {
-        (
-            word.hlend_classify.as_ref().unwrap(),
-            word.hlend_checks.as_slice(),
-        )
-    } else if word.classify.is_some() {
-        (word.classify.as_ref().unwrap(), word.checks.as_slice())
-    } else {
+    let Some((re, checks)) = word.classifier(delim.highlighting) else {
         return sentinel();
     };
-
-    let corr_line = match ctx.lines.get1(corr.lnum) {
-        Some(l) => l,
-        None => return sentinel(),
+    let Some(line) = ctx.lines.get1(corr.lnum) else {
+        return sentinel();
     };
-    let mut match_corr = corr_line
-        .get(corr.start0..corr.end0)
-        .unwrap_or("")
-        .to_string();
-    if let Ok(Some(caps)) = re2.captures_from_pos(corr_line, corr.start0) {
-        if let Some(m0) = caps.get(0) {
-            if m0.start() == corr.start0 && checks_ok(checks2, corr_line, corr.start0) {
-                match_corr = m0.as_str().to_string();
-                if down {
-                    let id = lset.regextwo.mid_list.len() + 1;
-                    if let Some(renu) = lset.regextwo.grp_renu.get(&id) {
-                        for (&from, &to) in renu {
-                            if !delim.groups.contains_key(&to) {
-                                if let Some(gm) = caps.get(from as usize) {
-                                    if !gm.as_str().is_empty() {
-                                        delim.groups.insert(to, gm.as_str().to_string());
-                                    }
-                                }
-                            }
-                        }
+    let mut match_corr = line.get(corr.start0..corr.end0).unwrap_or_default();
+    if let Ok(Some(caps)) = re.captures_input(anchored(line, corr.start0)) {
+        if let Some(m) = caps
+            .get(0)
+            .filter(|m| m.start() == corr.start0 && checks_ok(checks, line, corr.start0))
+        {
+            match_corr = m.as_str();
+            let mut capture = |from: u32, to| {
+                if let Some(group) = caps.get(from as usize).filter(|g| !g.as_str().is_empty()) {
+                    delim
+                        .groups
+                        .entry(to)
+                        .or_insert_with(|| group.as_str().to_owned());
+                }
+            };
+            if down {
+                let id = lset.regextwo.mid_list.len() + 1;
+                if let Some(renu) = lset.regextwo.grp_renu.get(&id) {
+                    for (&from, &to) in renu {
+                        capture(from, to);
                     }
-                } else {
-                    for &to in &lset.regextwo.need_grp {
-                        if !delim.groups.contains_key(&to) {
-                            if let Some(gm) = caps.get(to as usize) {
-                                if !gm.as_str().is_empty() {
-                                    delim.groups.insert(to, gm.as_str().to_string());
-                                }
-                            }
-                        }
-                    }
+                }
+            } else {
+                for &to in &lset.regextwo.need_grp {
+                    capture(to, to);
                 }
             }
         }
     }
 
-    ctx.state.perf.toc("get_matching_delims", "get_matches");
+    timer.toc("get_matches");
 
     // ---- phase 2: collect mids between seed and counterpart
     // (delim.vim:811-864)
     let mut list: Vec<(String, usize, usize)> = Vec::new();
     let mids_vim = &lset.regexone.mid;
     if !mids_vim.is_empty() && !ctx.gopts.delim_nomids && !same {
-        let mut mids_filled = fill_backrefs_vim(&remove_capture_groups(mids_vim), &delim.groups);
-        if lset.regextwo.extra_info.mid_hlend && delim.highlighting {
-            mids_filled = process_hlend(&mids_filled, -1);
-        }
-        if let Some(mids_p) = ctx.compile_pat(&mids_filled) {
-            let comb2_fast = match (&open_p.fast_main, &mids_p.fast_main, &close_p.fast_main) {
-                (Some(o), Some(mi), Some(c)) => {
-                    ctx.state.compile_fast(&format!("(?:{o})|(?:{mi})|(?:{c})"))
+        let hlend = lset.regextwo.extra_info.mid_hlend && delim.highlighting;
+        let prepare_mids = || {
+            let mut mid = fill_backrefs_vim(&remove_capture_groups(mids_vim), &delim.groups);
+            if hlend {
+                mid = process_hlend(&mid, -1);
+            }
+            let words = vec![
+                plan.words[0].clone(),
+                ctx.compile_pat(&mid)?,
+                plan.words[1].clone(),
+            ];
+            ScanPlan::new(ctx, words)
+        };
+        let dynamic;
+        let mid_plan = if fixed {
+            cset.mid_plans[usize::from(hlend)].get_or_init(prepare_mids)
+        } else {
+            dynamic = prepare_mids();
+            &dynamic
+        };
+        if let Some(mids) = mid_plan {
+            let mut depth = 0usize;
+            let distance = seed.lnum.abs_diff(corr.lnum);
+            scan(ctx, mids.scan_re(), seed, down, distance, |h, line| {
+                if h.lnum == corr.lnum
+                    && if down {
+                        h.start0 >= corr.start0
+                    } else {
+                        h.start0 <= corr.start0
+                    }
+                {
+                    return true;
                 }
-                _ => None,
-            };
-            let comb2_fancy = if comb2_fast.is_none() {
-                let combined2 = format!(
-                    "(?:{})|(?:{})|(?:{})",
-                    open_p.main, mids_p.main, close_p.main
-                );
-                ctx.state.compile_fancy(&combined2)
-            } else {
-                None
-            };
-            let scan2 = match (&comb2_fast, &comb2_fancy) {
-                (Some(f), _) => Some(ScanRe::Fast(f)),
-                (None, Some(r)) => Some(ScanRe::Fancy(r)),
-                _ => None,
-            };
-            if let Some(scan2) = scan2 {
-                let mids = scan_mids(
-                    ctx,
-                    &scan2,
-                    &[&open_p, &mids_p, &close_p],
-                    delim.lnum,
-                    seed0,
-                    corr,
-                    down,
-                    &skipfn,
-                );
-                list.extend(mids);
+                let Some((side, end)) = mids.side_at(line, h.start0) else {
+                    return false;
+                };
+                if skip(h.lnum, h.cnum(), line) {
+                    return false;
+                }
+                match if down { side } else { 2 - side } {
+                    0 => depth += 1,
+                    1 if depth == 0 => {
+                        list.push((line[h.start0..end].to_owned(), h.lnum, h.cnum()))
+                    }
+                    2 => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                false
+            });
+            if ctx.cancelled() {
+                return sentinel();
             }
         }
     }
 
-    list.push((match_corr, corr.lnum, corr.cnum()));
+    list.push((match_corr.to_owned(), corr.lnum, corr.cnum()));
     if !down {
         list.reverse();
     }
 
-    ctx.state.perf.toc("get_matching_delims", "mids");
+    timer.toc("mids");
     list
 }
 
-/// 'Same' open/close patterns (e.g. quotes): the counterpart is simply
-/// the next/previous occurrence (delim.vim:763-765).
-fn scan_same(
+/// Scan exact punctuation pairs directly. Skip expressions still see the
+/// original one-based positions in search order, including in reverse.
+fn scan_punctuation(
     ctx: &Ctx,
-    re: &ScanRe,
-    seed_lnum: usize,
-    seed0: usize,
+    seed: Pos,
     down: bool,
     stopline: usize,
-) -> Option<Hit> {
-    if down {
-        let lmax = (seed_lnum + stopline).min(ctx.lines.max_lnum());
-        for lnum in seed_lnum..=lmax {
-            if ctx.state.perf.timeout_check() {
-                return None;
-            }
-            let line = match ctx.lines.get1(lnum) {
-                Some(l) => l,
-                None => break,
-            };
-            let pos = if lnum == seed_lnum {
-                bound_up(line, seed0 + 1)
-            } else {
-                0
-            };
-            if let Some((s0, e0)) = re.find_at(line, pos) {
-                return Some(Hit {
-                    lnum,
-                    start0: s0,
-                    end0: e0,
-                });
-            }
+    (open, close): (u8, u8),
+    skip: &impl Fn(usize, usize, &str) -> bool,
+) -> Option<(String, usize, usize)> {
+    let mut depth = 0usize;
+    for lnum in scan_rows(ctx, seed, down, stopline) {
+        if ctx.cancelled() {
+            return None;
         }
-    } else {
-        let lmin = seed_lnum.saturating_sub(stopline).max(1);
-        for lnum in (lmin..=seed_lnum).rev() {
-            if ctx.state.perf.timeout_check() {
-                return None;
-            }
-            let line = match ctx.lines.get1(lnum) {
-                Some(l) => l,
-                None => continue,
-            };
-            let hits = enum_line(re, line, 0);
-            for h in hits.iter().rev() {
-                if lnum == seed_lnum && h.start0 >= seed0 {
-                    continue;
-                }
-                return Some(Hit { lnum, ..*h });
-            }
-        }
-    }
-    None
-}
-
-/// Depth-counting scan for the counterpart (replaces searchpairpos).
-/// `cands` gives side determination: index 0 = open, 1 = close.
-fn scan_first<F>(
-    ctx: &Ctx,
-    comb: &ScanRe,
-    cands: &[&CPat],
-    seed_lnum: usize,
-    seed0: usize,
-    down: bool,
-    stopline: usize,
-    skipfn: &F,
-) -> Option<Hit>
-where
-    F: Fn(usize, usize, &str) -> bool,
-{
-    let mut depth: i32 = 0;
-    if down {
-        let lmax = (seed_lnum + stopline).min(ctx.lines.max_lnum());
-        for lnum in seed_lnum..=lmax {
-            if ctx.state.perf.timeout_check() {
-                return None;
-            }
-            let line = match ctx.lines.get1(lnum) {
-                Some(l) => l,
-                None => break,
-            };
-            let mut pos = if lnum == seed_lnum {
-                bound_up(line, seed0 + 1)
-            } else {
-                0
-            };
-            loop {
-                let (s, e) = match comb.find_at(line, pos) {
-                    Some(x) => x,
-                    None => break,
-                };
-                if skipfn(lnum, s + 1, line) {
-                    match next_pos(line, s) {
-                        Some(p) => pos = p,
-                        None => break,
-                    }
-                    continue;
-                }
-                match side_at(line, s, cands) {
-                    Some(0) => depth += 1,
-                    Some(1) => {
-                        if depth == 0 {
-                            return Some(Hit {
-                                lnum,
-                                start0: s,
-                                end0: e,
-                            });
-                        }
-                        depth -= 1;
-                    }
-                    _ => {}
-                }
-                match next_pos(line, s) {
-                    Some(p) => pos = p,
-                    None => break,
-                }
-            }
-        }
-    } else {
-        let lmin = seed_lnum.saturating_sub(stopline).max(1);
-        for lnum in (lmin..=seed_lnum).rev() {
-            if ctx.state.perf.timeout_check() {
-                return None;
-            }
-            let line = match ctx.lines.get1(lnum) {
-                Some(l) => l,
-                None => continue,
-            };
-            let hits = enum_line(comb, line, 0);
-            for h in hits.iter().rev() {
-                if lnum == seed_lnum && h.start0 >= seed0 {
-                    // 'bW' without 'c': match must start before the seed
-                    continue;
-                }
-                if skipfn(lnum, h.start0 + 1, line) {
-                    continue;
-                }
-                match side_at(line, h.start0, cands) {
-                    Some(1) => depth += 1, // close
-                    Some(0) => {
-                        if depth == 0 {
-                            return Some(Hit { lnum, ..*h });
-                        }
-                        depth -= 1;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Phase-2 scan collecting mids at depth 0 between seed and counterpart.
-/// cands: [open, mids, close].
-fn scan_mids<F>(
-    ctx: &Ctx,
-    comb: &ScanRe,
-    cands: &[&CPat],
-    seed_lnum: usize,
-    seed0: usize,
-    corr: Hit,
-    down: bool,
-    skipfn: &F,
-) -> Vec<(String, usize, usize)>
-where
-    F: Fn(usize, usize, &str) -> bool,
-{
-    let mut out: Vec<(String, usize, usize)> = Vec::new();
-    let mut depth: i32 = 0;
-    let past_corr = |lnum: usize, s0: usize| -> bool {
-        if down {
-            lnum > corr.lnum || (lnum == corr.lnum && s0 + 1 >= corr.cnum())
+        let line = ctx.lines.get1(lnum)?;
+        let start = if down && lnum == seed.lnum {
+            seed.cnum.min(line.len())
         } else {
-            lnum < corr.lnum || (lnum == corr.lnum && s0 + 1 <= corr.cnum())
-        }
-    };
-    if down {
-        let lmax = corr.lnum.min(ctx.lines.max_lnum());
-        for lnum in seed_lnum..=lmax {
-            if ctx.state.perf.timeout_check() {
-                break;
-            }
-            let line = match ctx.lines.get1(lnum) {
-                Some(l) => l,
-                None => break,
-            };
-            let mut pos = if lnum == seed_lnum {
-                bound_up(line, seed0 + 1)
-            } else {
-                0
-            };
-            loop {
-                let (s, e) = match comb.find_at(line, pos) {
-                    Some(x) => x,
-                    None => break,
-                };
-                if past_corr(lnum, s) {
-                    return out;
-                }
-                if skipfn(lnum, s + 1, line) {
-                    match next_pos(line, s) {
-                        Some(p) => pos = p,
-                        None => break,
-                    }
-                    continue;
-                }
-                match side_at(line, s, cands) {
-                    Some(0) => depth += 1,
-                    Some(1) => {
-                        if depth == 0 {
-                            // mid: extent from the mids pattern itself
-                            let extent = cands[1]
-                                .re
-                                .find_from_pos(line, s)
-                                .ok()
-                                .flatten()
-                                .filter(|mm| mm.start() == s)
-                                .map(|mm| line[mm.start()..mm.end()].to_string())
-                                .unwrap_or_else(|| line[s..e].to_string());
-                            out.push((extent, lnum, s + 1));
-                        }
-                    }
-                    Some(2) => {
-                        if depth > 0 {
-                            depth -= 1;
-                        }
-                    }
-                    _ => {}
-                }
-                match next_pos(line, s) {
-                    Some(p) => pos = p,
-                    None => break,
-                }
-            }
-        }
-    } else {
-        let lmin = corr.lnum.max(1);
-        for lnum in (lmin..=seed_lnum).rev() {
-            if ctx.state.perf.timeout_check() {
-                break;
-            }
-            let line = match ctx.lines.get1(lnum) {
-                Some(l) => l,
-                None => continue,
-            };
-            let hits = enum_line(comb, line, 0);
-            for h in hits.iter().rev() {
-                if lnum == seed_lnum && h.start0 + 1 >= seed0 + 1 {
-                    continue;
-                }
-                if past_corr(lnum, h.start0) {
-                    return out;
-                }
-                if skipfn(lnum, h.start0 + 1, line) {
-                    continue;
-                }
-                match side_at(line, h.start0, cands) {
-                    Some(2) => depth += 1, // close
-                    Some(1) => {
-                        if depth == 0 {
-                            let extent = cands[1]
-                                .re
-                                .find_from_pos(line, h.start0)
-                                .ok()
-                                .flatten()
-                                .filter(|mm| mm.start() == h.start0)
-                                .map(|mm| line[mm.start()..mm.end()].to_string())
-                                .unwrap_or_else(|| line[h.start0..h.end0].to_string());
-                            out.push((extent, lnum, h.start0 + 1));
-                        }
-                    }
-                    Some(0) => {
-                        if depth > 0 {
-                            depth -= 1;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Enumerate union hits on one line for Next/Prev scans: the DFA union
-/// (over-approximate positions, exact starts) plus the exotic fancy union,
-/// merged and deduplicated by start position.
-fn union_line_hits(union: &Union, lnum: usize, line: &str, from0: usize, out: &mut Vec<Hit>) {
-    out.clear();
-    if let Some(fast) = union.fast.as_ref() {
-        let mut pos = bound_up(line, from0);
-        loop {
-            let m = match fast.find_at(line, pos) {
-                Some(m) => m,
-                None => break,
-            };
-            out.push(Hit {
-                lnum,
-                start0: m.start(),
-                end0: m.end(),
-            });
-            match next_pos(line, m.start()) {
-                Some(p) => pos = p,
-                None => break,
-            }
-        }
-    }
-    if let Some(ex) = union.exotic.as_ref() {
-        let mut pos = bound_up(line, from0);
-        loop {
-            let m = match ex.find_from_pos(line, pos) {
-                Ok(Some(m)) => m,
-                _ => break,
-            };
-            out.push(Hit {
-                lnum,
-                start0: m.start(),
-                end0: m.end(),
-            });
-            match next_pos(line, m.start()) {
-                Some(p) => pos = p,
-                None => break,
-            }
-        }
-    }
-    out.sort_by_key(|h| h.start0);
-    out.dedup_by_key(|h| h.start0);
-}
-
-fn enum_line(re: &ScanRe, line: &str, from0: usize) -> Vec<Hit> {
-    let mut hits = Vec::new();
-    let mut pos = bound_up(line, from0);
-    loop {
-        let (s0, e0) = match re.find_at(line, pos) {
-            Some(x) => x,
-            None => break,
+            0
         };
-        hits.push(Hit {
-            lnum: 0,
-            start0: s0,
-            end0: e0,
-        });
-        match next_pos(line, s0) {
-            Some(p) => pos = p,
-            None => break,
+        let end = if !down && lnum == seed.lnum {
+            seed.cnum.saturating_sub(1).min(line.len())
+        } else {
+            line.len()
+        };
+        let mut hits = memchr::memchr2_iter(open, close, &line.as_bytes()[start..end]);
+        while let Some(offset) = if down { hits.next() } else { hits.next_back() } {
+            let i = offset + start;
+            if ctx.cancelled() {
+                return None;
+            }
+            if skip(lnum, i + 1, line) {
+                continue;
+            }
+            if (line.as_bytes()[i] == open) == down {
+                depth += 1;
+            } else if depth == 0 {
+                return Some((line[i..i + 1].to_owned(), lnum, i + 1));
+            } else {
+                depth -= 1;
+            }
         }
     }
-    hits
+    None
 }
 
-fn compute_mid_skip(ctx: &Ctx, delim: &Delim) -> Option<MidSkip> {
-    let mm = ctx.bc.lists.midmap.as_ref()?;
-    let unanchored = |pat: &str, text: &str| -> bool {
-        ctx.state
-            .compile(pat, &ctx.translate_opts(false))
-            .map(|re| re.is_match(text).unwrap_or(false))
-            .unwrap_or(false)
-    };
-    let chosen = if delim.side == Side::Mid {
-        mm.elements
-            .iter()
-            .find(|(_, w)| unanchored(w, &delim.match_))
+fn scan_rows(ctx: &Ctx, seed: Pos, down: bool, stopline: usize) -> impl Iterator<Item = usize> {
+    let limit = if down {
+        ctx.lines.total.saturating_sub(seed.lnum)
     } else {
-        let syn = crate::skip::syn_name(delim.lnum, delim.cnum, false);
-        mm.elements.iter().find(|(s, _)| unanchored(s, &syn))
+        seed.lnum.saturating_sub(1)
     };
-    match chosen {
-        Some((s, w)) => MidSkip::compile_skip1(s, w, &ctx.bc.word),
-        None => MidSkip::compile_skip2(&mm.strike, &ctx.bc.word),
+    (0..=stopline.min(limit)).map(move |i| if down { seed.lnum + i } else { seed.lnum - i })
+}
+
+/// Visit overlapping hits strictly after/before the seed. Reverse scans use
+/// the same forward regex and reverse only the eligible hits, reusing storage
+/// across lines. Returning true from visit selects the hit and stops the walk.
+fn scan(
+    ctx: &Ctx,
+    re: ScanRe,
+    seed: Pos,
+    down: bool,
+    stopline: usize,
+    mut visit: impl FnMut(Hit, &str) -> bool,
+) -> Option<Hit> {
+    let mut reversed = Vec::new();
+    for lnum in scan_rows(ctx, seed, down, stopline) {
+        if ctx.cancelled() {
+            return None;
+        }
+        let line = ctx.lines.get1(lnum)?;
+        let from = if down && lnum == seed.lnum {
+            seed.cnum
+        } else {
+            0
+        };
+        let through = if !down && lnum == seed.lnum {
+            let Some(last) = seed.cnum.checked_sub(2) else {
+                continue;
+            };
+            last
+        } else {
+            line.len()
+        };
+        if down {
+            for hit in re.hits(lnum, line, from, through) {
+                if ctx.cancelled() {
+                    return None;
+                }
+                if visit(hit, line) {
+                    return Some(hit);
+                }
+            }
+        } else if let Some(hit) = reverse_find(
+            ctx,
+            &mut reversed,
+            from,
+            through.min(line.len()),
+            |a, b| re.hits(lnum, line, a, b),
+            |hit| visit(hit, line).then_some(hit),
+        ) {
+            return Some(hit);
+        }
     }
+    None
+}
+
+/// Merge the sorted DFA and exotic hits lazily, classifying a shared start
+/// just once. An accepted forward hit can stop both scanners immediately.
+fn union_hits<'a>(
+    union: &'a Union,
+    lnum: usize,
+    line: &'a str,
+    from: usize,
+    through: usize,
+) -> impl Iterator<Item = Hit> + 'a {
+    let mut fast = union
+        .fast
+        .iter()
+        .flat_map(move |re| ScanRe::Fast(re).hits(lnum, line, from, through))
+        .peekable();
+    let mut exotic = union
+        .exotic
+        .iter()
+        .flat_map(move |re| ScanRe::Fancy(re).hits(lnum, line, from, through))
+        .peekable();
+    std::iter::from_fn(move || match (fast.peek(), exotic.peek()) {
+        (None, _) => exotic.next(),
+        (_, None) => fast.next(),
+        (Some(a), Some(b)) if a.start0 < b.start0 => fast.next(),
+        (Some(a), Some(b)) if a.start0 > b.start0 => exotic.next(),
+        _ => {
+            exotic.next();
+            fast.next()
+        }
+    })
+}
+
+fn find_near(
+    ctx: &Ctx,
+    opts: &GetDelimOpts,
+    union: &Union,
+    cur: Pos,
+    stopline: usize,
+    check_skip: bool,
+) -> Option<(Hit, Delim)> {
+    let forward = opts.direction == Direction::Next;
+    let mut reversed = Vec::new();
+    let raw0 = cur.cnum.saturating_sub(1);
+    let count = if forward {
+        ctx.lines.total - cur.lnum
+    } else {
+        cur.lnum - 1
+    };
+    for delta in 0..=stopline.min(count) {
+        if ctx.cancelled() {
+            return None;
+        }
+        let lnum = if forward {
+            cur.lnum + delta
+        } else {
+            cur.lnum - delta
+        };
+        let line = ctx.lines.get1(lnum)?;
+        let from = if forward && delta == 0 { raw0 } else { 0 };
+        let through = if !forward && delta == 0 {
+            raw0.min(line.len())
+        } else {
+            line.len()
+        };
+
+        // Only positions a word actually claims are eligible for the skip
+        // check. A parser-level rejection at an unskipped position ends the
+        // search, whereas a false positive from the DFA does not.
+        let accept = |h: Hit| -> Option<Option<(Hit, Delim)>> {
+            if ctx.cancelled() {
+                return Some(None);
+            }
+            let candidate = classify(ctx, line, h, opts, raw0);
+            if matches!(candidate, Classify::Unclaimed)
+                || reject_by_skip(ctx, h, line, check_skip, forward)
+            {
+                return None;
+            }
+            Some(match candidate {
+                Classify::Claimed(d) => Some((h, d)),
+                _ => None,
+            })
+        };
+        let result = if let Some(bytes) = &union.punctuation {
+            let mut hits = (from..line.len().min(through + 1))
+                .filter(|&i| bytes.contains(line.as_bytes()[i]))
+                .map(|start0| Hit {
+                    lnum,
+                    start0,
+                    end0: start0 + 1,
+                });
+            if forward {
+                hits.find_map(accept)
+            } else {
+                hits.rev().find_map(accept)
+            }
+        } else if forward {
+            union_hits(union, lnum, line, from, through).find_map(accept)
+        } else {
+            reverse_find(
+                ctx,
+                &mut reversed,
+                from,
+                through,
+                |a, b| union_hits(union, lnum, line, a, b),
+                accept,
+            )
+        };
+        if let Some(result) = result {
+            return result;
+        }
+    }
+    None
+}
+
+fn compute_mid_skip<'a>(ctx: &'a Ctx, delim: &Delim) -> Option<&'a MidSkip> {
+    if ctx.compiled().mid_rules.is_empty() {
+        return None;
+    }
+    let syn;
+    let text = if delim.side == Side::Mid {
+        delim.match_.as_str()
+    } else if ctx.syntax_on {
+        syn = crate::skip::syn_name(delim.lnum, delim.cnum, false);
+        &syn
+    } else {
+        ""
+    };
+    for rule in &ctx.compiled().mid_rules {
+        let re = if delim.side == Side::Mid {
+            &rule.word
+        } else {
+            &rule.syntax
+        };
+        if re
+            .as_ref()
+            .is_some_and(|re| re.is_match(text).unwrap_or(false))
+        {
+            return rule.skip.as_ref();
+        }
+    }
+    ctx.compiled().mid_default.as_ref()
 }
 
 pub struct MatchOpts {
@@ -1456,7 +1296,7 @@ pub fn get_matching(ctx: &Ctx, seed: &Delim, opts: &MatchOpts) -> MatchingList {
         ctx.gopts.delim_stopline
     };
 
-    let mut work = seed.clone();
+    let mut work = None;
     let mut matches: Vec<Option<(String, usize, usize)>> = Vec::new();
     let downs: &[bool] = match seed.side {
         Side::Open => &[true],
@@ -1467,21 +1307,15 @@ pub fn get_matching(ctx: &Ctx, seed: &Delim, opts: &MatchOpts) -> MatchingList {
         if !matches.is_empty() {
             matches.push(None);
         }
-        let res = if seed.ts_id != 0 {
-            match &ctx.ts_lang {
-                Some(lang) => crate::treesitter::get_matching(
-                    ctx.state,
-                    ctx.gopts,
-                    &ctx.buf,
-                    ctx.buf.handle(),
-                    lang,
-                    seed.ts_id,
-                    down,
-                ),
-                None => Vec::new(),
-            }
+        let res = if let Some(info) = &seed.ts {
+            crate::treesitter::get_matching(ctx, info, down)
         } else {
-            get_matching_raw(ctx, &mut work, down, stopline)
+            get_matching_raw(
+                ctx,
+                work.get_or_insert_with(|| seed.clone()),
+                down,
+                stopline,
+            )
         };
         if res.is_empty() {
             continue;
@@ -1499,22 +1333,24 @@ pub fn get_matching(ctx: &Ctx, seed: &Delim, opts: &MatchOpts) -> MatchingList {
     }
 
     let len = matches.len();
-    if len == 0 {
+    if len == 0 || ctx.cancelled() {
         return MatchingList::default();
     }
     let mut delims: Vec<Delim> = Vec::with_capacity(len);
-    for (i, entry) in matches.iter().enumerate() {
+    let mut seed_index = 0;
+    for (i, entry) in matches.into_iter().enumerate() {
         match entry {
             None => {
+                seed_index = i;
                 let mut d = seed.clone();
                 d.match_index = i;
                 delims.push(d);
             }
             Some((m, l, c)) => {
                 let mut d = seed.clone();
-                d.lnum = *l;
-                d.cnum = *c;
-                d.match_ = m.clone();
+                d.lnum = l;
+                d.cnum = c;
+                d.match_ = m;
                 d.side = if i == 0 {
                     Side::Open
                 } else if i == len - 1 {
@@ -1529,30 +1365,22 @@ pub fn get_matching(ctx: &Ctx, seed: &Delim, opts: &MatchOpts) -> MatchingList {
         }
     }
 
-    let mut next = vec![0usize; len];
-    let mut prev = vec![0usize; len];
-    for i in 0..len {
-        next[i] = (i + 1) % len;
-        prev[i] = if i == 0 { len - 1 } else { i - 1 };
+    let virtual_end = len >= 2 && delims[len - 1].match_.is_empty();
+    if virtual_end && seed.highlighting && len <= 2 {
+        return MatchingList::default();
     }
-
-    // allow empty marker ending (delim.vim:138-144)
-    if len >= 2 && delims[len - 1].match_.is_empty() {
-        if seed.highlighting && len <= 2 {
-            return MatchingList::default();
-        }
-        prev[0] = len - 2;
-        next[len - 2] = 0;
+    MatchingList {
+        delims,
+        seed: seed_index,
+        cycle_len: len - usize::from(virtual_end),
     }
-
-    MatchingList { delims, next, prev }
 }
 
 // ---------------------------------------------------------------------------
 // get_surrounding
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct SurroundOpts {
     pub local: Option<bool>,
     pub stopline: usize,
@@ -1560,14 +1388,119 @@ pub struct SurroundOpts {
     pub highlighting: bool,
 }
 
-impl Default for SurroundOpts {
-    fn default() -> Self {
-        SurroundOpts {
-            local: None,
-            stopline: 0,
-            check_skip: false,
-            highlighting: false,
+const SYNTAX_CACHE_SIZE: usize = 8192;
+const SYNTAX_BLOCK_LINES: usize = 256;
+
+/// Neovim computes syntax forwards. Alternating backwards by one opener
+/// and forwards to its close repeatedly restarts that computation. After
+/// crossing several siblings, prime one block of candidate positions in
+/// document order. Never speculate on user expressions or cache across ops.
+fn prime_syntax(ctx: &Ctx, start: usize, end: usize) {
+    let Some(union) = ctx.compiled().unions.get(&SideQuery::BothAll) else {
+        return;
+    };
+    let Some(cache) = ctx.syntax_skips.get() else {
+        return;
+    };
+    let budget = SYNTAX_CACHE_SIZE - cache.borrow().len();
+    let opts = GetDelimOpts::new(Direction::Next, SideQuery::BothAll);
+    if budget < 2 {
+        return;
+    }
+    let mut remaining = budget;
+    for lnum in start..=end {
+        let Some(line) = ctx.lines.get1(lnum) else {
+            break;
+        };
+        for hit in union_hits(union, lnum, line, 0, line.len()) {
+            if remaining < 2 || ctx.cancelled() {
+                return;
+            }
+            if !matches!(classify(ctx, line, hit, &opts, 0), Classify::Claimed(_)) {
+                continue;
+            }
+            // The position just before each opener is also the origin
+            // of the following get_prev and determines skip inversion.
+            let prev_line = if hit.start0 == 0 {
+                ctx.lines.get1(lnum - 1).unwrap_or("")
+            } else {
+                ""
+            };
+            let prev = pos_prev(line, prev_line, Pos::new(lnum, hit.cnum()));
+            if let Some(text) = ctx.lines.get1(prev.lnum) {
+                ctx.skip_at(text, prev.lnum, prev.cnum);
+            }
+            ctx.skip_at(line, lnum, hit.cnum());
+            remaining -= 2;
         }
+        if ctx.cancelled() {
+            break;
+        }
+    }
+}
+
+/// With distinct, context-free punctuation we can rule out completed
+/// siblings in one backward pass. Each pair nests independently, even on
+/// malformed input such as `([)]`. Zero means an unrelated byte.
+struct PlainPairs {
+    opener: [u8; 256],
+    depth: [usize; 128],
+}
+
+impl PlainPairs {
+    fn new(bc: &BufCompiled) -> Option<Self> {
+        if bc.sets.is_empty() || !matches!(bc.skip, SkipKind::Default) || bc.lists.midmap.is_some()
+        {
+            return None;
+        }
+        let mut pairs = [0; 256];
+        for set in &bc.sets {
+            let (open, close) = set.punctuation?;
+            if pairs[open as usize] != 0 || pairs[close as usize] != 0 {
+                return None;
+            }
+            pairs[open as usize] = open;
+            pairs[close as usize] = open;
+        }
+        Some(Self {
+            opener: pairs,
+            depth: [0; 128],
+        })
+    }
+
+    fn candidate(&mut self, ctx: &Ctx, cursor: Pos, walk: Pos, stopline: usize) -> Option<Pos> {
+        let first = cursor.lnum.saturating_sub(stopline).max(1);
+        for lnum in (first..=walk.lnum).rev() {
+            if ctx.cancelled() {
+                return None;
+            }
+            let bytes = ctx.lines.get1(lnum)?.as_bytes();
+            let end = if lnum == walk.lnum {
+                walk.cnum.min(bytes.len())
+            } else {
+                bytes.len()
+            };
+            for (i, &byte) in bytes[..end].iter().enumerate().rev() {
+                let open = self.opener[byte as usize];
+                if open == 0 {
+                    continue;
+                }
+                if ctx.cancelled() {
+                    return None;
+                }
+                let level = &mut self.depth[open as usize];
+                if byte == open {
+                    if *level == 0 {
+                        return Some(Pos::new(lnum, i + 1));
+                    }
+                    *level -= 1;
+                } else if Pos::new(lnum, i + 1) != cursor {
+                    // A close exactly under the cursor still encloses it.
+                    *level += 1;
+                }
+            }
+        }
+        None
     }
 }
 
@@ -1578,11 +1511,10 @@ pub fn get_surrounding(
     count: usize,
     opts: &SurroundOpts,
 ) -> Option<(Delim, Delim, MatchingList)> {
-    ctx.state.perf.tic("delim#get_surrounding");
+    let timer = ctx.state.perf.tic("delim#get_surrounding");
     let cursor = ctx.cursor()?;
-    let pos_val_cursor = cursor.val();
-    let mut pos_val_last = pos_val_cursor;
-    let mut pos_val_open = pos_val_cursor - 1;
+    let mut last = cursor;
+    let mut previous_open = Pos::new(cursor.lnum, cursor.cnum.saturating_sub(1));
 
     let mut counter = count as i64;
     let local = opts.local.unwrap_or(count == 0);
@@ -1592,17 +1524,11 @@ pub fn get_surrounding(
         ctx.gopts.delim_stopline
     };
 
-    let cursor_skip = {
-        let line = ctx.lines.get1(cursor.lnum).unwrap_or("");
-        skip_at(
-            ctx.state,
-            &ctx.bc.skip,
-            line,
-            cursor.lnum,
-            cursor.cnum,
-            ctx.syntax_on,
-        )
-    };
+    let bc = ctx.compiled();
+    if ctx.syntax_on && matches!(bc.skip, SkipKind::Default | SkipKind::Syn { .. }) {
+        ctx.syntax_skips.get_or_init(RefCell::default);
+    }
+    let cursor_skip = ctx.skip_at(ctx.lines.get1(cursor.lnum)?, cursor.lnum, cursor.cnum);
     let check_skip = if opts.check_skip {
         Some(true)
     } else if cursor_skip {
@@ -1611,41 +1537,64 @@ pub fn get_surrounding(
         None
     };
 
-    let mut best: Option<(Delim, Delim)> = None;
+    let mut best = None;
     let mut walk = cursor;
     let mode = ctx.mode_char();
-    let tick = ctx.buf.get_changedtick().unwrap_or(0);
-    let bufh = ctx.buf.handle();
-
-    // memo validity
-    {
-        let mut memo = ctx.state.surround_memo.borrow_mut();
-        let entry = memo.entry(bufh).or_insert_with(|| (tick, HashMap::new()));
-        if entry.0 != tick {
-            entry.0 = tick;
-            entry.1.clear();
+    // Syntax and arbitrary expressions can change without a text edit.
+    let use_memo = ctx.tree().is_none()
+        && !ctx.syntax_on
+        && !bc.has_syntax_constraints
+        && !matches!(bc.skip, SkipKind::Raw { .. });
+    let mut plain = if use_memo { PlainPairs::new(bc) } else { None };
+    if use_memo {
+        let mut memo = bc.surround_memo.borrow_mut();
+        // The opener records a skip flag only within 'synmaxcol', even
+        // when a prefix rule is active without any syntax definitions.
+        if memo.tick != ctx.lines.tick || memo.synmaxcol != ctx.synmaxcol {
+            memo.tick = ctx.lines.tick;
+            memo.synmaxcol = ctx.synmaxcol;
+            memo.entries.clear();
         }
     }
 
     let mut result: Option<(Delim, Delim, MatchingList)> = None;
-    while pos_val_open < pos_val_last {
+    // Avoid scanning speculative rows for quick, local lookups.
+    let start = Instant::now();
+    let mut walked = 0;
+    let mut primed_from = cursor.lnum.saturating_add(1);
+    while previous_open < last {
+        if let Some(pairs) = &mut plain {
+            let Some(candidate) = pairs.candidate(ctx, cursor, walk, stopline) else {
+                break;
+            };
+            // Validate the opener and its counterpart through the regular
+            // matcher. An unmatched opener can still have an enclosing pair.
+            walk = candidate;
+        }
+        if ctx.tree().is_none()
+            && ctx.syntax_skips.get().is_some()
+            && walked >= 6
+            && walk.lnum < primed_from
+            && start.elapsed() >= std::time::Duration::from_millis(5)
+            && cursor.lnum.saturating_sub(walk.lnum) <= walked * 8
+        {
+            let first = cursor.lnum.saturating_sub(stopline).max(1);
+            if walk.lnum < first {
+                break;
+            }
+            primed_from = walk.lnum.saturating_sub(SYNTAX_BLOCK_LINES - 1).max(first);
+            prime_syntax(ctx, primed_from, walk.lnum);
+        }
+        walked += 1;
         let key = crate::state::MemoKey {
-            lnum: walk.lnum,
-            cnum: walk.cnum,
+            pos: walk,
             mode,
+            local,
+            stopline,
+            check_skip,
         };
-        // the treesitter engine's delim-info cache is a small LRU keyed by
-        // uuid; a memoized TS delim can outlive its cache entry, so the
-        // memo is only used for classic-engine walks (the original's memo
-        // keys include curswant and rarely hit across calls)
-        let use_memo = ctx.ts_lang.is_none();
         let cached = if use_memo {
-            ctx.state
-                .surround_memo
-                .borrow()
-                .get(&bufh)
-                .and_then(|(_, m)| m.get(&key))
-                .cloned()
+            bc.surround_memo.borrow().entries.get(&key).cloned()
         } else {
             None
         };
@@ -1664,14 +1613,12 @@ pub fn get_surrounding(
                 o.stopline = stopline;
                 o.at = Some(walk);
                 let d = get_delim_multi(ctx, &o);
-                if use_memo {
-                    ctx.state
-                        .surround_memo
-                        .borrow_mut()
-                        .entry(bufh)
-                        .or_insert_with(|| (tick, HashMap::new()))
-                        .1
-                        .insert(key, d.clone());
+                if use_memo && !ctx.cancelled() {
+                    let mut memo = bc.surround_memo.borrow_mut();
+                    if memo.entries.len() >= 4096 {
+                        memo.entries.clear();
+                    }
+                    memo.entries.insert(key, d.clone());
                 }
                 d
             }
@@ -1681,7 +1628,12 @@ pub fn get_surrounding(
             None => break,
         };
 
-        if ctx.state.perf.timeout_check() && !ctx.gopts.delim_count_fail {
+        // No earlier classic opener can reach the cursor within its
+        // matching budget. Avoid walking every sibling to the start of a file.
+        if ctx.tree().is_none() && cursor.lnum.saturating_sub(open.lnum) > stopline {
+            break;
+        }
+        if ctx.cancelled() {
             break;
         }
 
@@ -1700,32 +1652,36 @@ pub fn get_surrounding(
         };
 
         if !ml.is_empty() {
-            let seed_idx = ml
-                .delims
-                .iter()
-                .position(|d| d.word_id != MID_SENTINEL)
-                .unwrap_or(0);
+            let seed_idx = ml.seed_index();
             let close_idx = if local {
                 ml.next_of(seed_idx)
             } else {
                 ml.len() - 1
             };
             let close = &ml.delims[close_idx];
-            let pos_val_try = close.pos().val() + close.end_offset() as i64;
-            if pos_val_try >= pos_val_cursor {
+            if close.end_pos() >= cursor {
                 if counter <= 1 {
                     result = Some((ml.delims[seed_idx].clone(), close.clone(), ml));
                     break;
                 }
                 counter -= 1;
-                best = Some((open.clone(), close.clone()));
+                if ctx.gopts.delim_count_fail {
+                    // Text objects also need the links of the last valid pair.
+                    best = Some((open.clone(), close.clone(), ml));
+                }
             } else {
-                pos_val_last = pos_val_open;
-                pos_val_open = open.pos().val();
+                last = previous_open;
+                previous_open = open.pos();
             }
         } else {
-            pos_val_last = pos_val_open;
-            pos_val_open = open.pos().val();
+            // Any earlier opener of this type would need the inner pair
+            // to close first. Its search limit is no farther away, so we
+            // can rule out the whole type after a failed forward scan.
+            if let (Some(pairs), [byte]) = (&mut plain, open.match_.as_bytes()) {
+                pairs.opener[*byte as usize] = 0;
+            }
+            last = previous_open;
+            previous_open = open.pos();
         }
 
         if open.lnum == 1 && open.cnum == 1 {
@@ -1734,22 +1690,23 @@ pub fn get_surrounding(
         let open_line = ctx.lines.get1(open.lnum).unwrap_or("");
         let prev_line = ctx.lines.get1(open.lnum.saturating_sub(1)).unwrap_or("");
         walk = pos_prev(open_line, prev_line, open.pos());
-        if ctx.state.perf.timeout_check() && !ctx.gopts.delim_count_fail {
+        if ctx.cancelled() {
             break;
         }
     }
 
+    if ctx.cancelled() {
+        return None;
+    }
     if let Some(r) = result {
-        ctx.state.perf.toc("delim#get_surrounding", "accept");
+        timer.toc("accept");
         return Some(r);
     }
-    if let Some((o, c)) = best {
-        if ctx.gopts.delim_count_fail {
-            ctx.state.perf.toc("delim#get_surrounding", "bad_count");
-            return Some((o, c, MatchingList::default()));
-        }
+    if best.is_some() {
+        timer.toc("bad_count");
+        return best;
     }
-    ctx.state.perf.toc("delim#get_surrounding", "fail");
+    timer.toc("fail");
     None
 }
 
@@ -1760,19 +1717,15 @@ pub fn get_surround_nearest(
     open_idx: usize,
     cur: Pos,
 ) -> Option<(usize, usize)> {
-    let pos_val_open = ml.delims[open_idx].pos().val();
-    let mut pos_val_prev = pos_val_open;
+    let open = ml.delims[open_idx].pos();
+    let mut prev = open;
     let mut i = ml.next_of(open_idx);
-    let mut pos_val_next = ml.delims[i].pos().val();
-    let cur_val = cur.val();
-    while pos_val_next > pos_val_open {
-        let end_offset = ml.delims[i].end_offset() as i64;
-        if pos_val_prev <= cur_val && pos_val_next + end_offset >= cur_val {
+    while ml.delims[i].pos() > open {
+        if prev <= cur && ml.delims[i].end_pos() >= cur {
             return Some((ml.prev_of(i), i));
         }
-        pos_val_prev = pos_val_next;
+        prev = ml.delims[i].pos();
         i = ml.next_of(i);
-        pos_val_next = ml.delims[i].pos().val();
     }
     None
 }
@@ -1780,18 +1733,19 @@ pub fn get_surround_nearest(
 /// Port of matchup#delim#jump_target (delim.vim:285): the column of the
 /// last character of the delim, probing for overlapping delims.
 pub fn jump_target(ctx: &Ctx, delim: &Delim) -> usize {
-    let mut column = delim.cnum as isize + delim.match_.len() as isize - 1;
-    if delim.match_.len() < 2 {
-        return column.max(1) as usize;
+    if delim.match_.is_empty() {
+        return delim.cnum.saturating_sub(1).max(1);
     }
-    for _ in 0..delim.match_.len() - 1 {
+    for (offset, _) in delim.match_.char_indices().rev() {
+        if offset == 0 {
+            break;
+        }
+        let column = delim.cnum + offset;
         let mut o = GetDelimOpts::new(Direction::Current, SideQuery::BothAll);
-        o.at = Some(Pos::new(delim.lnum, column.max(1) as usize));
-        match get_delim_multi(ctx, &o) {
-            None => break,
-            Some(t) if t.set == delim.set => break,
-            Some(_) => column -= 1,
+        o.at = Some(Pos::new(delim.lnum, column));
+        if get_delim_multi(ctx, &o).is_none_or(|t| t.set == delim.set) {
+            return column;
         }
     }
-    column.max(1) as usize
+    delim.cnum.max(1)
 }
