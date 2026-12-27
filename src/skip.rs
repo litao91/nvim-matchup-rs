@@ -6,7 +6,15 @@ use fancy_regex::Regex;
 use nvim_oxi::{Array, Object};
 use once_cell::sync::Lazy;
 
-use crate::vimregex::{translate, Opts};
+use crate::vimregex::{translate_buffer, BufferOpts, Opts};
+
+fn skip_options(word: &str) -> BufferOpts {
+    BufferOpts::from(&Opts {
+        word: word.to_owned(),
+        captures: false,
+        ..Opts::default()
+    })
+}
 
 static RE_COMMENT_STRING: Lazy<Regex> = Lazy::new(|| Regex::new("(?i)(?:String|Comment)").unwrap());
 
@@ -32,6 +40,10 @@ pub enum SkipKind {
 /// Compile b:match_skip into an evaluator.
 /// Port of s:init_delim_skip (loader.vim:697-728).
 pub fn compile_skip(match_skip: &str, word: &str) -> SkipKind {
+    compile_buffer_skip(match_skip, &skip_options(word))
+}
+
+pub(crate) fn compile_buffer_skip(match_skip: &str, opts: &BufferOpts) -> SkipKind {
     if match_skip.is_empty() {
         return SkipKind::Default;
     }
@@ -41,13 +53,11 @@ pub fn compile_skip(match_skip: &str, word: &str) -> SkipKind {
         let invert = cs[0] == 'S' || cs[0] == 'R';
         let syntax = cs[0] == 's' || cs[0] == 'S';
         // `=~?` : case-insensitive, unanchored
-        if let Ok(t) = translate(
+        if let Ok(t) = translate_buffer(
             &rest,
-            &Opts {
-                word: word.to_string(),
+            &BufferOpts {
                 ignorecase: true,
-                captures: false,
-                scan: false,
+                ..opts.clone()
             },
         ) {
             if t.prefix_checks.is_empty() {
@@ -286,28 +296,22 @@ pub enum MidSkip {
 
 impl MidSkip {
     pub fn compile_skip1(syn: &str, word: &str, word_class: &str) -> Option<MidSkip> {
+        Self::compile_buffer_skip1(syn, word, &skip_options(word_class))
+    }
+
+    pub(crate) fn compile_buffer_skip1(
+        syn: &str,
+        word: &str,
+        opts: &BufferOpts,
+    ) -> Option<MidSkip> {
         // `=~#`: case-sensitive; word pattern is anchored at the start of
         // the text from the cursor position.
-        let syn_t = translate(
-            syn,
-            &Opts {
-                word: word_class.to_string(),
-                ignorecase: false,
-                captures: false,
-                scan: false,
-            },
-        )
-        .ok()?;
-        let word_t = translate(
-            word,
-            &Opts {
-                word: word_class.to_string(),
-                ignorecase: false,
-                captures: false,
-                scan: false,
-            },
-        )
-        .ok()?;
+        let opts = BufferOpts {
+            ignorecase: false,
+            ..opts.clone()
+        };
+        let syn_t = translate_buffer(syn, &opts).ok()?;
+        let word_t = translate_buffer(word, &opts).ok()?;
         if !syn_t.prefix_checks.is_empty() || !word_t.prefix_checks.is_empty() {
             return None;
         }
@@ -318,13 +322,15 @@ impl MidSkip {
     }
 
     pub fn compile_skip2(strike: &str, word_class: &str) -> Option<MidSkip> {
-        let t = translate(
+        Self::compile_buffer_skip2(strike, &skip_options(word_class))
+    }
+
+    pub(crate) fn compile_buffer_skip2(strike: &str, opts: &BufferOpts) -> Option<MidSkip> {
+        let t = translate_buffer(
             strike,
-            &Opts {
-                word: word_class.to_string(),
+            &BufferOpts {
                 ignorecase: false,
-                captures: false,
-                scan: false,
+                ..opts.clone()
             },
         )
         .ok()?;
@@ -364,18 +370,16 @@ pub(crate) struct SyntaxConstraint {
 }
 
 impl SyntaxConstraint {
-    pub(crate) fn new(arg: &str, word: &str) -> Self {
+    pub(crate) fn new(arg: &str, opts: &BufferOpts) -> Self {
         let (pat, offset) = arg.split_once(';').unwrap_or((arg, "0"));
         let invert = pat.starts_with('!');
         let pat = pat.strip_prefix('!').unwrap_or(pat);
-        let opts = Opts {
-            word: word.to_owned(),
+        let opts = BufferOpts {
             ignorecase: false,
-            captures: false,
-            scan: false,
+            ..opts.clone()
         };
         // Translate Vim syntax before wrapping in a Rust non-capturing group.
-        let re = translate(pat, &opts)
+        let re = translate_buffer(pat, &opts)
             .ok()
             .filter(|t| t.prefix_checks.is_empty())
             .and_then(|t| Regex::new(&format!("^(?:{})$", t.pattern)).ok());

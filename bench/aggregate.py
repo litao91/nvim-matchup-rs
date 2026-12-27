@@ -38,6 +38,8 @@ def index(payload, expected_engine):
         if key in data or type(row['iters']) is not int or row['iters'] < 1 or sorted(times) != times or not all(
                 math.isfinite(t) and t > 0 for t in times):
             raise ValueError(f'invalid or duplicate measurement for {key}')
+        if 'delimiters' in row and (type(row['delimiters']) is not int or row['delimiters'] < 0):
+            raise ValueError(f'invalid delimiter count for {key}')
         data[key] = row
     if not data:
         raise ValueError('empty benchmark results')
@@ -45,20 +47,25 @@ def index(payload, expected_engine):
 
 
 def table(file, ops, rs, orig, speedups=None):
+    counts = any('delimiters' in rs[file, op] for op in ops)
+    column = ' Delimiters |' if counts else ''
     rows = [
-        '| Operation | vim-matchup median (ms) | Rust median (ms) | Speedup '
+        f'| Operation |{column} vim-matchup median (ms) | Rust median (ms) | Speedup '
         '| vim-matchup p95 (ms) | Rust p95 (ms) |',
-        '|---|---:|---:|---:|---:|---:|',
+        '|---|' + '---:|' * (6 if counts else 5),
     ]
     for op in ops:
         a, b = orig[file, op], rs[file, op]
         if a['iters'] != b['iters']:
             raise ValueError(f'iteration counts differ for {file} {op}')
+        if a.get('delimiters') != b.get('delimiters'):
+            raise ValueError(f'delimiter counts differ for {file} {op}')
+        count = f" {a.get('delimiters', '—')} |" if counts else ''
         ratio = a['median'] / b['median']
         if speedups is not None:
             speedups[op].append(ratio)
         rows.append(
-            f"| {op} | {a['median']:,.4f} | {b['median']:,.4f} "
+            f"| {op} |{count} {a['median']:,.4f} | {b['median']:,.4f} "
             f"| {ratio:,.1f}× | {a['p95']:,.4f} | {b['p95']:,.4f} |")
     return rows
 
@@ -92,7 +99,8 @@ def main():
 Run `make bench` after generating the fixtures with `python3 bench/gen.py`.
 Each engine runs in a separate headless Neovim process with the same buffers.
 Both processes disable Tree-sitter, syntax highlighting and offscreen previews.
-The driver checks the active engine on each fixture before timing it.
+The driver checks the active engine on each fixture and verifies the number of
+delimiters returned by every raw lookup. Both engines must agree on that count.
 
 ## Environment
 
@@ -104,10 +112,16 @@ The driver checks the active engine on each fixture before timing it.
 
 ## Reading the results
 
+- The delimiter count distinguishes a missed search (0), a starting token
+  alone (1) and a complete pair (2). An em dash marks a rendering or motion
+  operation that does not return a list of delimiters.
 - The synthetic files contain one outer block with many sibling blocks. The outer
   pair exceeds the default 1,500-line search limit at every size. `matching_outer`
   returns just its starting token and `surrounding_deep` finds no enclosing pair.
   `matching_middle` finds a complete pair within the limit.
+- These are warm measurements on unchanged text. Repeated enclosing searches
+  can reuse the positions of completed siblings and previously unmatched tokens.
+  The first search after an edit must check those positions again.
 - The real Vim file combines Neovim runtime syntax files. Results depend on the
   installed runtime. Use `make bench-local` to time a verified 25,000-line match.
 - `highlight` alternates between the middle and deep positions. `motion_unmatched`

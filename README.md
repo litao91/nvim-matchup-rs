@@ -27,7 +27,7 @@ The optional build helper uses `vim.async` on newer Neovim builds.
 Use `:lua require('matchup_rs.build').build_log()` for its log.
 
 The same release module has been tested on Linux x86-64 with Neovim 0.11.0, 0.12.0,
-0.13.0 and 0.14.0-dev (`fccbf6028b`). Some hot paths use version-specific C API
+0.13.0 and 0.14.0-dev (`2e57153ec4`). Some hot paths use version-specific C API
 signatures. New development snapshots can change that ABI. Other platforms are unverified.
 
 ## Using the plugin
@@ -45,6 +45,16 @@ The plugin respects existing custom mappings and aliases to its `<Plug>` actions
 It takes over stock matchit mappings and matchparen highlighting during setup.
 Disabling a mapping group restores the stock mappings it replaced and leaves later
 user overrides intact.
+
+Operator motions that have no destination leave the buffer unchanged. This includes
+a count that makes a full cycle and a block whose only other endpoint is a virtual
+Tree-sitter close. A virtual close can still bound a text object.
+
+In HTML, `i%` selects the contents of a paired element and `a%` includes both
+complete tags, even with multiline attributes or quoted `>` characters. If
+Tree-sitter supplies only a virtual close for a missing end tag, the selection
+is cancelled. Set `matchpref = { html = { classic_textobj = true } }` to use
+ordinary delimiter boundaries.
 
 - `:NoMatchParen` clears and disables highlighting. `:DoMatchParen` turns it back on.
 - `:MatchupReload` resets the buffer caches and allows timed-out parsers to retry.
@@ -104,19 +114,42 @@ events and restores the previous window statusline when cleared.
 **Classic matching** uses `matchpairs`, native filetype definitions and buffer-local
 `match_words` rules. Rust translates Vim patterns, scans for candidate positions and
 checks the exact match, including word boundaries, syntax constraints and backreferences.
-Simple punctuation pairs use byte scans. Reverse scans start near the cursor and retain
-the whole line for anchors, overlapping matches and lookaround. The engine fetches
-buffer text in 128-line blocks as needed, keyed by buffer and revision.
+Simple punctuation pairs use byte scans. The engine builds scanners on demand and
+skips rules when a required marker, such as a tag's `<`, is missing. Reverse scans
+start near the cursor and retain the whole line for anchors, overlapping matches
+and lookaround. The engine fetches buffer text in 128-line blocks as needed, keyed
+by buffer and revision.
+
+For custom rules, `\w` matches ASCII letters, digits and underscore. The plugin
+reads the character options used by the rules and tracks changes to those options.
+
+| Pattern | Characters |
+| --- | --- |
+| `\k` | Keywords according to `iskeyword`, `lisp` and Neovim's Unicode classes |
+| `\i` | Identifiers according to `isident`, limited to Latin-1 |
+| `\f` | Filename characters according to `isfname` and all code points above Latin-1 |
+| `\p` | Printable characters, including `isprint` adjustments on Neovim 0.11 and 0.12 |
+
+The uppercase forms of these four patterns exclude ASCII digits. Word boundaries
+distinguish Unicode character classes, such as Latin and CJK text. The tables
+match the tested Neovim versions, including the different treatment of superscripts
+and subscripts in 0.11. Future Unicode tables can differ.
 
 **Tree-sitter matching** loads installed parsers from `parser/` on the runtime path
 and reads `queries/<language>/matchup.scm`, including the queries in `after/`.
-It uses the Rust `tree-sitter` crate directly. Each buffer caches a tree and a small
-number of query regions. After an edit, the engine checks the recorded changed range
-against the previous revision and uses a full snapshot when it cannot establish the
-range. Large enclosing scopes can expand beyond the initial query region. Missing
-grammars and failed parses fall back to classic rules. A root parse exceeding the
-250 ms cooperative budget disables further attempts for that buffer until reload
-or unload.
+It uses the Rust `tree-sitter` crate directly. Each buffer caches a tree and up to
+eight query regions. Searches start near the cursor and compare nearby classic
+brackets with Tree-sitter captures. A tie goes to Tree-sitter. After an edit,
+the engine checks the changed range against the previous revision and uses a full
+snapshot if it cannot establish the range. Large enclosing scopes can expand
+beyond the initial query region. Missing grammars and failed parses fall back to
+classic rules. A root parse exceeding the 250 ms cooperative budget disables
+further attempts for that buffer until reload or unload.
+
+**Enclosing searches** can reuse verified endpoints of completed sibling pairs
+while the text and rules stay unchanged. The first search after an edit checks
+the affected buffer again. Results that depend on syntax definitions or a custom
+skip expression are evaluated again on each operation.
 
 Markdown supports first-level inline content and fenced code with an installed grammar
 and matching queries. General nested language injections and custom Lua language
@@ -135,21 +168,34 @@ expressions can execute through Neovim. Only set them from trusted sources.
 `make bench-local` runs the [Rust benchmark driver](bench/hotpaths.rs) inside headless
 Neovim. It tests each result, discards one warm-up and reports the median and p95 in
 microseconds, including the editor calls. The following table compares release builds
-of this project on a Linux x86-64 Xeon E5-2682 v4 with Neovim 0.14.0-dev (`fccbf6028b`).
-Each entry is the median of three run medians. The warm operations reuse state in a
-single editor process per run.
+of this project on a Linux x86-64 Xeon E5-2682 v4 with Neovim 0.14.0-dev (`2e57153ec4`).
+Each entry is the median of three run medians. Each run uses a fresh editor process.
+To compare another installed build with the same driver, run
+`MRS_ROOT=/path/to/other/checkout make bench-local` from this checkout.
 
 | Operation | `6fabddd` (µs) | Updated (µs) |
 | --- | ---: | ---: |
-| Match a short `(x)` pair | 16.1 | 7.6 |
-| Match the last pair in 20,000 bracket bytes with keyword rules | 6,339 | 13.3 |
-| Edit and match one line in 25,000 lines | 655 | 34.3 |
-| Match the first and last lines across 25,000 lines | 70,333 | 663 |
-| Find the enclosing pair after 501 sibling pairs | 4,740 | 31.4 |
-| Find outer braces around 1,000 unclosed parentheses | 524,369 | 10.5 |
-| Match a cached Lua function in 1,500 lines with Tree-sitter | 6,761 | 9.5 |
-| Change a Lua return value and match the function | 7,435 | 451 |
-| Refresh an offscreen preview with a long CJK line | 5,932 | 62.8 |
+| Match a short `(x)` pair | 16.8 | 7.0 |
+| Match the last pair in 20,000 bracket bytes with keyword rules | 6,281 | 8.4 |
+| Check a non-delimiter at the end of a 10,504-byte Vim line | 18,737 | 19.8 |
+| Search backward through 250 HTML lines with no tags | 30,485 | 85.8 |
+| Match a Lua block containing 330 `if`/`else` blocks | 3,569 | 531 |
+| Edit and match one line in 25,000 lines | 656 | 33.5 |
+| Match the first and last lines across 25,000 lines | 70,437 | 722 |
+| Find the enclosing pair after 501 sibling pairs | 4,926 | 32.9 |
+| Find outer braces around 1,000 unclosed parentheses | 499,568 | 9.5 |
+| Match different pairs among 2,500 Lua calls with Tree-sitter | 46,465 | 10.4 |
+| Find a Python list around 500 calls with Tree-sitter | 643,826 | 87.5 |
+| Repeat the Python search with syntax highlighting enabled | 695,909 | 17,095 |
+| Move the closing bracket and repeat the search with syntax enabled | 698,175 | 18,707 |
+| Match a cached Lua function in 1,500 lines with Tree-sitter | 6,870 | 4.4 |
+| Change a Lua return value and match the function | 7,432 | 346 |
+| Refresh an offscreen preview with a long CJK line | 5,769 | 63.8 |
+
+The first two Python searches move the cursor within a list on an unchanged tree.
+The edit case inserts or removes a line before the closing bracket and checks
+its new row each time. Initial parsing and rule compilation are outside these
+measurements.
 
 During 240 edits of the 25,000-line fixture, median process RSS growth dropped from
 36,164 KiB to 0 KiB at the measurement resolution. RSS measures resident pages and
@@ -181,7 +227,7 @@ The diff harness compares current, next, previous, matching and enclosing result
 Tree-sitter memo at each position to avoid stale delimiter IDs. All differences fail
 the comparison. `make bench` writes `bench/RESULTS.md` and can take tens of minutes.
 `make bench-ts` runs each file in a fresh process with `treesitter.max_lines = 0`
-and verifies that both plugins used Tree-sitter.
+and verifies that both plugins used Tree-sitter and found matching pairs.
 
 ## Source guide
 

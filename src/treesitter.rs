@@ -30,7 +30,7 @@ use tree_sitter_language::LanguageFn;
 use crate::engine::{Ctx, Direction, GetDelimOpts};
 use crate::lines::{Changes, Lines, Source};
 use crate::state::{GOpts, State};
-use crate::types::Delim;
+use crate::types::{Delim, Pos};
 use crate::words::Side;
 
 /// Sentinel `Delim::set` value marking treesitter-engine delims.
@@ -110,9 +110,17 @@ struct TsMatch {
     mtype: MatchType,
     range: Span,
     length: i64,
+    /// Query order breaks ties between captures of the same kind.
+    order: usize,
     /// Byte range of the last captured node, for scope parent-walks.
     last_node: (usize, usize),
     scope: OnceCell<Option<Span>>,
+}
+
+impl TsMatch {
+    fn start(&self) -> (i64, i64) {
+        (self.range.0, self.range.1)
+    }
 }
 
 /// Keep the origin with the seed. A long outward search cannot evict it.
@@ -123,6 +131,13 @@ pub struct CachedDelim {
     range: Span,
     key: usize,
     scope: Span,
+}
+
+impl CachedDelim {
+    /// The virtual close can be exactly at the exclusive scope end.
+    pub(crate) fn ends_before(&self, cursor: Pos) -> bool {
+        (self.scope.2 + 1, self.scope.3 + 1) < (cursor.lnum as i64, cursor.cnum as i64)
+    }
 }
 
 pub(crate) struct BufTree {
@@ -380,21 +395,23 @@ fn query(state: &State, lang: &str) -> Option<Rc<CompiledQuery>> {
 
 /// A single edit covering the changed bytes. Use the source offsets from
 /// the snapshot instead of counting newlines three times on each keystroke.
-fn diff_edit(old: &Source, new: &Source) -> Option<InputEdit> {
+fn diff_edit(old: &Source, new: &Source, changed: Range<usize>) -> Option<InputEdit> {
     if std::ptr::eq(old, new) {
         return None;
     }
     let ob = old.text.as_bytes();
     let nb = new.text.as_bytes();
-    let mut start = 0usize;
-    while start < ob.len() && start < nb.len() && ob[start] == nb[start] {
+    // The splice already established a common prefix and suffix. Only
+    // refine the affected lines, including their terminating newlines.
+    let mut start = changed.start;
+    let mut eold = changed.end;
+    let mut enew = nb.len() - (ob.len() - eold);
+    while start < eold && start < enew && ob[start] == nb[start] {
         start += 1;
     }
-    if start == ob.len() && start == nb.len() {
+    if start == eold && start == enew {
         return None;
     }
-    let mut eold = ob.len();
-    let mut enew = nb.len();
     while eold > start && enew > start && ob[eold - 1] == nb[enew - 1] {
         eold -= 1;
         enew -= 1;
@@ -464,14 +481,18 @@ pub(crate) fn ensure_tree(state: &State, lines: &Lines, lang: &str) -> Option<Rc
     }
 
     let changes = state.ts.borrow().changes.get(&bufnr).cloned();
-    let source = old
+    let update = old
         .as_ref()
-        .and_then(|c| changes.as_ref()?.update(lines, c.tick, &c.tree.source))
-        .or_else(|| lines.source())?;
+        .and_then(|c| changes.as_ref()?.update(lines, c.tick, &c.tree.source));
+    let (source, changed) = match update {
+        Some((source, changed)) => (source, Some(changed)),
+        None => (lines.source()?, None),
+    };
     let language = language(state, lang)?;
     let old_tree = if let Some(cached) = old {
         let bt = cached.tree;
-        let Some(edit) = diff_edit(&bt.source, &source) else {
+        let range = changed.unwrap_or(0..bt.source.text.len());
+        let Some(edit) = diff_edit(&bt.source, &source, range) else {
             // Replacing a line with itself or undoing before the next read
             // can advance changedtick without changing the source. Reuse
             // the parse and cached query windows, including embedded regions.
@@ -697,7 +718,11 @@ fn eval_general_predicates(
 struct MatchWindow {
     rows: Range<usize>,
     quotes: bool,
+    /// Sorted by start, then by original query order.
     delims: Vec<TsMatch>,
+    /// Maximum extent for single-line captures. A multiline capture
+    /// disables the lower bound for current lookups.
+    max_width: Option<i64>,
     scopes: Vec<HashSet<Span>>,
 }
 
@@ -831,27 +856,53 @@ impl BufTree {
         &self,
         ctx: &Ctx,
         row: usize,
-        required: Option<Range<usize>>,
+        required: Range<usize>,
+        current: bool,
     ) -> Option<Rc<MatchWindow>> {
-        let rows = query_rows(row, ctx.gopts.ts_stopline, ctx.lines.total, required)?;
+        let stopline = ctx.gopts.ts_stopline;
+        let mut rows = query_rows(row, stopline, ctx.lines.total, Some(required.clone()))?;
         let quotes = ctx.gopts.ts_enable_quotes;
         {
             let mut windows = self.windows.borrow_mut();
-            if let Some(i) = windows
-                .iter()
-                .position(|w| w.rows == rows && w.quotes == quotes)
-            {
+            if let Some(i) = windows.iter().position(|w| {
+                w.quotes == quotes
+                    && (w.rows == rows
+                        || (w.rows.start <= required.start
+                            && required.end <= w.rows.end
+                            && rows.start <= required.start
+                            && required.end <= rows.end))
+            }) {
                 windows[..=i].rotate_right(1);
                 return Some(Rc::clone(&windows[0]));
+            }
+            // After an edit the common case is just a cursor lookup and
+            // its small enclosing scope. Center a small first window there.
+            // On further movement amortize the query over full blocks.
+            if current && windows.is_empty() {
+                rows = query_rows(row, stopline.min(8), ctx.lines.total, None)?;
             }
         }
         let q = query(ctx.state, &self.lang)?;
         let window = Rc::new(collect_matches(self, &q, rows, quotes, ctx)?);
-        // Two active positions can each need a cursor block and a wider
-        // scope. Keep them in recency order without growing on every move.
-        const MAX_WINDOWS: usize = 4;
         let mut windows = self.windows.borrow_mut();
-        windows.truncate(MAX_WINDOWS - 1);
+        // A default 400-line walk can cross eight 64-line blocks. Evicting
+        // the first block before reaching the last repeats every query for
+        // the next sibling. Limit extra retention on dense or wide scopes.
+        const MAX_WINDOWS: usize = 8;
+        const DENSE_WINDOWS: usize = 4;
+        const CAPTURE_LIMIT: usize = 4096;
+        let captures = window.delims.len()
+            + windows
+                .iter()
+                .take(MAX_WINDOWS - 1)
+                .map(|w| w.delims.len())
+                .sum::<usize>();
+        let capacity = if captures <= CAPTURE_LIMIT {
+            MAX_WINDOWS
+        } else {
+            DENSE_WINDOWS
+        };
+        windows.truncate(capacity - 1);
         windows.insert(0, Rc::clone(&window));
         Some(window)
     }
@@ -905,6 +956,7 @@ fn collect_matches(
         rows,
         quotes,
         delims: Vec::new(),
+        max_width: Some(0),
         scopes: vec![HashSet::new(); compiled.identifiers],
     };
     let mut seen = HashSet::new();
@@ -967,7 +1019,11 @@ fn collect_matches(
             }
             let length = byte_at(&bt.source.line_starts, bytes.len(), er, ec) as i64
                 - first.start_byte() as i64;
+            out.max_width = out
+                .max_width
+                .and_then(|w| (sr == er).then_some(w.max(ec - sc)));
             out.delims.push(TsMatch {
+                order: out.delims.len(),
                 identifier,
                 mtype,
                 range,
@@ -979,7 +1035,11 @@ fn collect_matches(
     }
     // Never publish a partial or cancelled query as a complete cache entry.
     drop(matches);
-    (!ctx.cancelled() && !cursor.did_exceed_match_limit()).then_some(out)
+    if ctx.cancelled() || cursor.did_exceed_match_limit() {
+        return None;
+    }
+    out.delims.sort_unstable_by_key(|m| (m.start(), m.order));
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1029,24 +1089,6 @@ pub(crate) fn active_lang(
     verdict
 }
 
-fn is_in_range(m: &TsMatch, line: i64, col: i64) -> bool {
-    let (rs, cs, re, ce) = m.range;
-    let (ps, pe_row, pe_col) = (line, line, col + 1);
-    if ps < rs {
-        return false;
-    }
-    if ps == rs && col < cs {
-        return false;
-    }
-    if pe_row > re {
-        return false;
-    }
-    if pe_row == re && pe_col > ce {
-        return false;
-    }
-    true
-}
-
 fn sides_for(side: &crate::words::SideQuery) -> &'static [MatchType] {
     use crate::words::SideQuery::*;
     match side {
@@ -1068,7 +1110,11 @@ fn side_of(mt: MatchType) -> Side {
 }
 
 /// Locate a seed without moving the window cursor.
-pub(crate) fn get_delim(ctx: &Ctx, opts: &GetDelimOpts) -> Option<Delim> {
+pub(crate) fn get_delim(
+    ctx: &Ctx,
+    opts: &GetDelimOpts,
+    nearest: &impl Fn() -> Option<Pos>,
+) -> Option<Delim> {
     let cur = opts.at.or_else(|| ctx.cursor())?;
     let row = cur.lnum.checked_sub(1)?;
     let col = opts.cursor_byte(ctx, cur)?;
@@ -1081,7 +1127,7 @@ pub(crate) fn get_delim(ctx: &Ctx, opts: &GetDelimOpts) -> Option<Delim> {
     let root = ctx.tree()?;
     let point = Point::new(row, col);
     let tree = root.at(ctx, point);
-    let result = find_delim(tree, ctx, opts, point, &rows);
+    let result = find_delim(tree, ctx, opts, point, &rows, nearest);
     if result.is_some() || opts.direction == Direction::Current || std::ptr::eq(root, tree) {
         return result;
     }
@@ -1118,9 +1164,20 @@ pub(crate) fn get_delim(ctx: &Ctx, opts: &GetDelimOpts) -> Option<Delim> {
         if ctx.cancelled() || start.elapsed() >= PARSE_TIMEOUT {
             return None;
         }
+        // Avoid parsing a region entirely beyond a known classic hit.
+        if nearest().is_some_and(|p| {
+            let at = Point::new(p.lnum - 1, p.cnum - 1);
+            if forward {
+                region.range.start_point > at
+            } else {
+                region.range.end_point <= at
+            }
+        }) {
+            break;
+        }
         let other = root.at(ctx, region.range.start_point);
         if other.lang == tree.lang {
-            if let Some(d) = find_delim(other, ctx, opts, point, &rows) {
+            if let Some(d) = find_delim(other, ctx, opts, point, &rows, nearest) {
                 return Some(d);
             }
         }
@@ -1134,6 +1191,7 @@ fn find_delim(
     opts: &GetDelimOpts,
     point: Point,
     rows: &Range<usize>,
+    nearest: &impl Fn() -> Option<Pos>,
 ) -> Option<Delim> {
     let Point { row, column: col } = point;
     let limit = tree.rows.start.max(rows.start)..tree.rows.end.min(rows.end);
@@ -1143,9 +1201,21 @@ fn find_delim(
         Direction::Prev => row.min(limit.end.checked_sub(1)?),
     };
     while limit.contains(&probe) && !ctx.cancelled() {
+        // Consult the classic engine only when leaving the cursor block.
+        // Include the hit row since Tree-sitter wins on equal positions.
+        if probe != row
+            && nearest().is_some_and(|p| row.abs_diff(probe) > (row + 1).abs_diff(p.lnum))
+        {
+            break;
+        }
         // Each block covers every capture starting there. Once a candidate
         // wins, no farther block can contain a closer starting position.
-        let window = tree.window(ctx, row, Some(probe..probe + 1))?;
+        let window = tree.window(
+            ctx,
+            row,
+            probe..probe + 1,
+            opts.direction == Direction::Current,
+        )?;
         if let Some(info) = best_in_window(&window, ctx, opts, (row as i64, col as i64), &limit) {
             return make_delim(tree, ctx, opts, &window, info);
         }
@@ -1165,35 +1235,53 @@ fn best_in_window<'a>(
     pos: (i64, i64),
     limit: &Range<usize>,
 ) -> Option<&'a TsMatch> {
+    let delims = &window.delims;
+    let sides = sides_for(&opts.side);
+    let rank = |m: &TsMatch| sides.iter().position(|&side| side == m.mtype);
+    if opts.direction == Direction::Current {
+        // Keep every overlapping capture. Shorter ranges have priority,
+        // followed by side preference and finally the original query order.
+        let end = delims.partition_point(|m| m.start() <= pos);
+        let first = window.max_width.map_or(0, |width| {
+            delims[..end].partition_point(|m| m.start() <= (pos.0, pos.1 - width))
+        });
+        return delims[first..end]
+            .iter()
+            .filter(|m| pos < (m.range.2, m.range.3))
+            .filter(|m| m.mtype != MatchType::Mid || !ctx.gopts.delim_nomids)
+            .filter_map(|m| Some(((m.length, rank(m)?, m.order), m)))
+            .min_by_key(|&(key, _)| key)
+            .map(|(_, m)| m);
+    }
+
+    // A parent query can return captures outside the requested block.
+    // Walk from the nearest eligible start and only compare ties there.
+    let first_row = window.rows.start.max(limit.start) as i64;
+    let end_row = window.rows.end.min(limit.end) as i64;
+    let forward = opts.direction == Direction::Next;
+    let mut candidates = if forward {
+        let start = pos.max((first_row, 0));
+        delims[delims.partition_point(|m| m.start() < start)..].iter()
+    } else {
+        delims[..delims.partition_point(|m| m.start() <= pos && m.range.0 < end_row)].iter()
+    };
     let mut best: Option<&TsMatch> = None;
-    for &side in sides_for(&opts.side) {
-        if opts.direction == Direction::Current && side == MatchType::Mid && ctx.gopts.delim_nomids
+    let mut priority = (usize::MAX, usize::MAX);
+    while let Some(m) = if forward {
+        candidates.next()
+    } else {
+        candidates.next_back()
+    } {
+        if m.range.0 < first_row
+            || m.range.0 >= end_row
+            || best.is_some_and(|b| b.start() != m.start())
         {
-            continue;
+            break;
         }
-        for m in window.delims.iter().filter(|m| m.mtype == side) {
-            let start = (m.range.0, m.range.1);
-            // A parent match may also return captures in another block.
-            // Only a current lookup can use a range starting before it.
-            if opts.direction != Direction::Current
-                && (!window.rows.contains(&(start.0 as usize))
-                    || !limit.contains(&(start.0 as usize)))
-            {
-                continue;
-            }
-            let better = match opts.direction {
-                Direction::Current => {
-                    is_in_range(m, pos.0, pos.1) && best.is_none_or(|b| m.length < b.length)
-                }
-                Direction::Next => {
-                    start >= pos && best.is_none_or(|b| start < (b.range.0, b.range.1))
-                }
-                Direction::Prev => {
-                    start <= pos && best.is_none_or(|b| start > (b.range.0, b.range.1))
-                }
-            };
-            if better {
+        if let Some(side) = rank(m) {
+            if (side, m.order) < priority {
                 best = Some(m);
+                priority = (side, m.order);
             }
         }
     }
@@ -1244,11 +1332,11 @@ pub(crate) fn get_matching(
     let Some(tree) = ctx.tree() else {
         return Vec::new();
     };
-    let (start, _, end, end_col) = cached.scope;
+    let (start, start_col, end, end_col) = cached.scope;
     let row = cached.range.0.max(0) as usize;
     let tree = tree.at(ctx, Point::new(row, cached.range.1.max(0) as usize));
     let required = start as usize..end as usize + 1;
-    let Some(window) = tree.window(ctx, row, Some(required)) else {
+    let Some(window) = tree.window(ctx, row, required, false) else {
         return Vec::new();
     };
     let counterpart = if down {
@@ -1258,18 +1346,26 @@ pub(crate) fn get_matching(
     };
     let mut out = Vec::new();
     let mut got_close = false;
-    for m in &window.delims {
-        if m.mtype != counterpart && (ctx.gopts.delim_nomids || m.mtype != MatchType::Mid) {
+    let delims = &window.delims;
+    let seed = (cached.range.0, cached.range.1);
+    let (lo, hi) = if down {
+        (
+            delims.partition_point(|m| m.start() <= seed),
+            delims.partition_point(|m| m.start() <= (end, end_col)),
+        )
+    } else {
+        (
+            delims.partition_point(|m| m.start() < (start, start_col)),
+            delims.partition_point(|m| m.start() < seed),
+        )
+    };
+    for m in &delims[lo.min(hi)..hi] {
+        if m.identifier != cached.key
+            || (m.mtype != counterpart && (ctx.gopts.delim_nomids || m.mtype != MatchType::Mid))
+        {
             continue;
         }
-        let (row, col, _, _) = m.range;
-        if row < start || row > end || m.identifier != cached.key {
-            continue;
-        }
-        let seed = (cached.range.0, cached.range.1);
-        if (down && (row, col) <= seed) || (!down && (row, col) >= seed) {
-            continue;
-        }
+        let (row, col) = m.start();
         if ctx.cancelled() {
             return Vec::new();
         }
@@ -1279,7 +1375,6 @@ pub(crate) fn get_matching(
         out.push((tree.text(m), (row + 1) as usize, (col + 1).max(0) as usize));
         got_close |= m.mtype == MatchType::Close;
     }
-    out.sort_by_key(|m| (m.1, m.2));
     if down && !got_close {
         // Empty-match sentinel at the scope end.
         out.push((String::new(), end as usize + 1, end_col as usize + 1));
@@ -1312,14 +1407,45 @@ pub fn invalidate(state: &State, bufnr: Option<i32>) {
 mod tests {
     use super::{diff_edit, query_rows, InputEdit, Point, Source};
 
-    fn edit(old: &str, new: &str) -> Option<InputEdit> {
-        let source = |text: &str| Source {
+    fn source(text: &str) -> Source {
+        Source {
             text: text.to_owned(),
             line_starts: std::iter::once(0)
                 .chain(text.match_indices('\n').map(|(i, _)| i + 1))
                 .collect(),
-        };
-        diff_edit(&source(old), &source(new))
+        }
+    }
+
+    fn edit(old: &str, new: &str) -> Option<InputEdit> {
+        diff_edit(&source(old), &source(new), 0..old.len())
+    }
+
+    #[test]
+    fn bounded_edits_reconstruct_the_new_source_at_utf8_boundaries() {
+        for (before, after) in [
+            ("", "inserted\n"),
+            ("deleted\n", ""),
+            ("┐\n", "│\n"),
+            ("x─\n", "x一\n"),
+            ("foo\n", "foo\nfoo\n"),
+            ("one\ntwo\n", "one\ntwo\n"),
+        ] {
+            let prefix = "first\nfoo\n";
+            let old = source(&format!("{prefix}{before}foo\nlast\n"));
+            let new = source(&format!("{prefix}{after}foo\nlast\n"));
+            let replaced = prefix.len()..prefix.len() + before.len();
+            let edit = diff_edit(&old, &new, replaced.clone());
+            assert_eq!(edit.is_none(), before == after);
+            if let Some(e) = edit {
+                assert!(e.start_byte >= replaced.start && e.old_end_byte <= replaced.end);
+                let mut text = old.text;
+                text.replace_range(
+                    e.start_byte..e.old_end_byte,
+                    &new.text[e.start_byte..e.new_end_byte],
+                );
+                assert_eq!(text, new.text);
+            }
+        }
     }
 
     #[test]

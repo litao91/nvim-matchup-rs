@@ -261,12 +261,17 @@ pub fn find_matching_pair(ctx: &Ctx, visual: bool, down: bool) -> bool {
         2
     };
     trace_with(|| format!("FMP ml len {}", ml.len()));
-    if ml.len() < min_len {
+    if ml.len() < min_len || ml.cycle_len < 2 {
         trace("FMP ml too short");
         return false;
     }
 
     let idx = ml.advance(ml.seed_index(), down, vars.count1 as usize);
+    // A full cycle is a no-op. Entering Visual mode here would make a
+    // pending operator consume a character (or an entire forced line).
+    if is_oper && idx == ml.seed_index() {
+        return false;
+    }
     let target = &ml.delims[idx];
     trace_with(|| {
         format!(
@@ -466,14 +471,26 @@ pub fn find_unmatched(ctx: &Ctx, visual: bool, down: bool, timeout: f64) -> bool
 // z% and Z%
 // ---------------------------------------------------------------------------
 
+fn after_opener(ctx: &Ctx, delim: &Delim) -> Option<Pos> {
+    let next = pos_next(ctx.lines.get1(delim.lnum)?, delim.end_pos());
+    (next.lnum <= ctx.lines.total).then_some(next)
+}
+
+fn past_indent(ctx: &Ctx, mut pos: Pos) -> Pos {
+    if in_indent(ctx, pos) {
+        let line = ctx.lines.get1(pos.lnum).unwrap_or("");
+        pos.cnum = 1 + line
+            .bytes()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+    }
+    pos
+}
+
 /// Port of matchup#motion#jump_inside (motion.vim:254).
 pub fn jump_inside(ctx: &Ctx, visual: bool) -> bool {
     let vars = read_vars(ctx);
     let force = ctx.mode.strip_prefix("no").unwrap_or("");
-    let save_pos = match ctx.cursor() {
-        Some(p) => p,
-        None => return false,
-    };
 
     ctx.timeout_start(750.0);
 
@@ -497,22 +514,13 @@ pub fn jump_inside(ctx: &Ctx, visual: bool) -> bool {
                 }
             }
         };
-        let delim = match delim {
-            Some(d) => d,
-            None => {
-                let mut win = ctx.win.clone();
-                set_cursor(&mut win, ctx, save_pos);
-                return false;
-            }
+        let Some(np) = delim.and_then(|d| after_opener(ctx, &d)) else {
+            return false;
         };
-        let mut np = Pos::new(delim.lnum, delim.cnum + delim.end_offset());
-        let line = ctx.lines.get1(np.lnum).unwrap_or("");
-        np = pos_next(line, np);
         new_pos = Some(np);
     }
 
     let mut win = ctx.win.clone();
-    set_cursor(&mut win, ctx, save_pos);
 
     let mut new_pos = match new_pos {
         Some(p) => p,
@@ -535,14 +543,8 @@ pub fn jump_inside(ctx: &Ctx, visual: bool) -> bool {
     }
 
     // jump ahead if inside indent
-    if !is_oper && in_indent(ctx, new_pos) {
-        let line = ctx.lines.get1(new_pos.lnum).unwrap_or("");
-        let indent_len = line
-            .chars()
-            .take_while(|c| c.is_whitespace())
-            .map(|c| c.len_utf8())
-            .sum::<usize>();
-        new_pos.cnum = 1 + indent_len;
+    if !is_oper {
+        new_pos = past_indent(ctx, new_pos);
     }
 
     // 'selection' exclusive (motion only goes forwards)
@@ -560,71 +562,39 @@ pub fn jump_inside(ctx: &Ctx, visual: bool) -> bool {
 /// Port of matchup#motion#jump_inside_prev (motion.vim:317).
 pub fn jump_inside_prev(ctx: &Ctx, visual: bool) -> bool {
     let vars = read_vars(ctx);
-    let save_pos = match ctx.cursor() {
-        Some(p) => p,
-        None => return false,
-    };
-
     ctx.timeout_start(750.0);
 
     if visual {
         ensure_visual();
     }
 
-    let mut new_pos: Option<Pos> = None;
-    'outer: for _ in 0..vars.count1 {
-        let o = GetDelimOpts::new(Direction::Current, SideQuery::Open);
-        if let Some(d) = engine::get_delim_multi(ctx, &o) {
-            let mut win = ctx.win.clone();
-            let pl = ctx.lines.get1(d.lnum).unwrap_or("");
-            let ppl = ctx.lines.get1(d.lnum.saturating_sub(1)).unwrap_or("");
-            let p = pos_prev(pl, ppl, d.pos());
-            set_cursor(&mut win, ctx, p);
-        }
-
-        for _tries in 0..2 {
-            let o = GetDelimOpts::new(Direction::Prev, SideQuery::Open);
-            let delim = match engine::get_delim_multi(ctx, &o) {
-                Some(d) => d,
-                None => {
-                    let mut win = ctx.win.clone();
-                    set_cursor(&mut win, ctx, save_pos);
-                    return false;
-                }
-            };
-            let mut np = Pos::new(delim.lnum, delim.cnum + delim.end_offset());
-            let line = ctx.lines.get1(np.lnum).unwrap_or("");
-            np = pos_next(line, np);
-
-            if in_indent(ctx, np) {
-                let line = ctx.lines.get1(np.lnum).unwrap_or("");
-                let indent_len = line
-                    .chars()
-                    .take_while(|c| c.is_whitespace())
-                    .map(|c| c.len_utf8())
-                    .sum::<usize>();
-                np.cnum = 1 + indent_len;
-            }
-
-            if np.smaller(&save_pos) {
-                new_pos = Some(np);
-                break 'outer;
-            }
-
-            let mut win = ctx.win.clone();
-            let p = pos_prev_eol(ctx, delim.pos());
-            set_cursor(&mut win, ctx, p);
-        }
-    }
-
-    let mut win = ctx.win.clone();
-    set_cursor(&mut win, ctx, save_pos);
-
-    let mut new_pos = match new_pos {
-        Some(p) => p,
-        None => return false,
+    // Probe positions without moving the real cursor. Starting on an opener
+    // or just inside it must not consume a count. A failed count is atomic.
+    let Some(mut new_pos) = ctx.cursor() else {
+        return false;
     };
-
+    let mut o = GetDelimOpts::new(Direction::Prev, SideQuery::Open);
+    o.at = Some(new_pos);
+    let mut remaining = vars.count1;
+    loop {
+        let Some(delim) = engine::get_delim_multi(ctx, &o) else {
+            return false;
+        };
+        if let Some(pos) = after_opener(ctx, &delim).map(|p| past_indent(ctx, p)) {
+            if pos < new_pos {
+                new_pos = pos;
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        let prev = pos_prev_eol(ctx, delim.pos());
+        if prev >= delim.pos() {
+            return false;
+        }
+        o.at = Some(prev);
+    }
     let is_oper = !vars.operator.is_empty();
     if is_oper && vars.selection == "exclusive" {
         new_pos = pos_next_eol(ctx, new_pos);
@@ -633,7 +603,7 @@ pub fn jump_inside_prev(ctx: &Ctx, visual: bool) -> bool {
     if !ctx.gopts.motion_keepjumps {
         normal("m`");
     }
-    set_cursor(&mut win, ctx, new_pos);
+    set_cursor(&mut ctx.win.clone(), ctx, new_pos);
     true
 }
 
@@ -659,7 +629,7 @@ pub fn insert_mode(ctx: &Ctx) {
     } else {
         2
     };
-    if ml.len() < min_len {
+    if ml.len() < min_len || ml.cycle_len < 2 {
         return;
     }
     let idx = ml.seed_index();

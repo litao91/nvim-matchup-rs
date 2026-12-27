@@ -14,9 +14,8 @@ use mlua::{Table, Value};
 use nvim_oxi::api::Buffer;
 use nvim_oxi::Array;
 
-use crate::skip::{compile_skip, MidSkip, SkipKind, SyntaxConstraint};
-use crate::types::Delim;
-use crate::vimregex::{self, translate, Opts};
+use crate::skip::{compile_buffer_skip, MidSkip, SkipKind, SyntaxConstraint};
+use crate::vimregex::{self, translate_buffer, BufferOpts, CharClasses};
 use crate::words::*;
 
 // ---------------------------------------------------------------------------
@@ -24,7 +23,18 @@ use crate::words::*;
 // ---------------------------------------------------------------------------
 
 pub type SharedRegex = Rc<Regex>;
-pub type PrefixChecks = Vec<(SharedRegex, bool)>;
+#[derive(Clone)]
+pub enum CheckedPrefix {
+    Lookbehind {
+        regex: SharedRegex,
+        negated: bool,
+    },
+    MatchStart {
+        prefix: SharedRegex,
+        whole: SharedRegex,
+    },
+}
+pub type PrefixChecks = Vec<CheckedPrefix>;
 type CheckedPattern = (SharedRegex, PrefixChecks, String);
 
 /// A compiled delimiter word (one of open/mid/close of a set).
@@ -34,6 +44,7 @@ pub struct CompiledWord {
     /// Translated main pattern (no captures), for union scans.
     pub main: String,
     pub max_bytes: Option<usize>,
+    pub(crate) start: vimregex::StartHint,
     /// Compiled main pattern; None when translation/compilation failed
     /// (the word is then disabled).
     pub scan: Option<SharedRegex>,
@@ -52,7 +63,7 @@ pub struct CompiledWord {
     pub first: Option<vimregex::FirstBytes>,
     /// Lookaround-free over-approximation for the DFA scan union
     /// (`regex` crate); None when the word cannot be scan-translated.
-    pub fast_main: Option<String>,
+    pub fast: Option<Rc<regex::Regex>>,
     /// Mandatory literal prefix of matches (string, case-insensitive):
     /// cheap filter before the anchored classify regex.
     pub lit_prefix: Option<(String, bool)>,
@@ -106,18 +117,35 @@ impl CompiledSet {
 }
 
 pub struct Union {
-    /// Full fancy-regex union (exact extents): used for Current scans.
-    pub re: Option<SharedRegex>,
-    /// Longest possible match in the union. None includes unbounded words.
-    pub max_bytes: Option<usize>,
     /// Lookaround-free DFA union (over-approximate positions; classify
     /// filters exactly): used for Next/Prev multi-line scans.
-    pub fast: Option<Rc<regex::Regex>>,
+    fast: Option<Rc<regex::Regex>>,
+    unmarked: Option<Unmarked>,
     /// Fancy union of the words that could not be scan-translated.
     pub exotic: Option<SharedRegex>,
-    /// Exact byte set when every alternative matches a single punctuation byte.
-    pub punctuation: Option<vimregex::FirstBytes>,
-    pub empty: bool,
+}
+
+/// Dropping lookbehinds can turn a tag or heredoc name into a match at
+/// nearly every byte. Without its required marker no such word can start.
+struct Unmarked {
+    markers: Vec<String>,
+    remaining: Option<Rc<regex::Regex>>,
+}
+
+impl Union {
+    pub(crate) fn fast_for(&self, line: &str, through: usize) -> Option<&regex::Regex> {
+        if let Some(filter) = &self.unmarked {
+            let prefix = &line.as_bytes()[..through.min(line.len())];
+            if !filter
+                .markers
+                .iter()
+                .any(|m| memchr::memmem::find(prefix, m.as_bytes()).is_some())
+            {
+                return filter.remaining.as_deref();
+            }
+        }
+        self.fast.as_deref()
+    }
 }
 
 /// A (set, side, word) slot, for classify candidate dispatch.
@@ -133,6 +161,11 @@ pub struct Dispatch {
     pub by_byte: Vec<Vec<WordRef>>,
     /// All words in classify order, for positions with no byte (EOL).
     pub all: Vec<WordRef>,
+    /// Longest possible match in this group. None includes unbounded words.
+    pub max_bytes: Option<usize>,
+    /// Exact byte set when every alternative matches a single punctuation byte.
+    pub punctuation: Option<vimregex::FirstBytes>,
+    union: OnceCell<Union>,
 }
 
 pub(crate) struct MidRule {
@@ -149,13 +182,23 @@ pub struct BufCompiled {
     pub(crate) mid_default: Option<MidSkip>,
     pub lists: DelimLists,
     pub sets: Vec<CompiledSet>,
-    pub unions: HashMap<SideQuery, Union>,
-    pub dispatch: HashMap<SideQuery, Dispatch>,
-    /// Word character class derived from &iskeyword.
-    pub word: String,
+    dispatch: [OnceCell<Dispatch>; SideQuery::ALL.len()],
+    pub classes: Rc<CharClasses>,
+    class_inputs: ClassInputs,
     pub ignorecase: bool,
     pub skip: SkipKind,
+    /// Raw rules determine which character options we need to recheck.
+    rules_hash: u64,
+    /// Highlight reuse also depends on the resolved character classes.
     pub src_hash: u64,
+}
+
+impl BufCompiled {
+    /// Most highlights only use BothAll. Construct each dispatch table on
+    /// demand, in the same order as the original match_words alternatives.
+    pub(crate) fn dispatch(&self, query: SideQuery) -> &Dispatch {
+        self.dispatch[query as usize].get_or_init(|| Dispatch::new(&self.sets, query))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -594,20 +637,15 @@ pub struct State {
     pub snapshot: RefCell<Option<Rc<crate::lines::Lines>>>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct TransKey {
-    pub pattern: String,
-    pub word: String,
-    pub ignorecase: bool,
-    pub captures: bool,
-    pub scan: bool,
-}
+type TransKey = (String, BufferOpts);
 
 #[derive(Default)]
 pub(crate) struct SurroundMemo {
     pub tick: u32,
     pub synmaxcol: i64,
-    pub entries: HashMap<MemoKey, Option<Delim>>,
+    /// The grammar can change while the buffer text and matchpairs stay the same.
+    pub tree: std::rc::Weak<crate::treesitter::BufTree>,
+    pub entries: HashMap<MemoKey, Option<Rc<crate::engine::SurroundSeed>>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -731,7 +769,7 @@ impl State {
     }
 
     /// Translate + compile with the shared cache.
-    pub fn compile(&self, pattern: &str, opts: &Opts) -> Option<SharedRegex> {
+    pub fn compile(&self, pattern: &str, opts: impl Into<BufferOpts>) -> Option<SharedRegex> {
         // Translate (cheap, deterministic) then look up the compiled regex
         // by its translated pattern string.
         let t = self.translate_cached(pattern, opts)?;
@@ -744,18 +782,16 @@ impl State {
     }
 
     /// Translate with a cache keyed by pattern and options.
-    pub fn translate_cached(&self, pattern: &str, opts: &Opts) -> Option<vimregex::Translated> {
-        let key = TransKey {
-            pattern: pattern.to_string(),
-            word: opts.word.clone(),
-            ignorecase: opts.ignorecase,
-            captures: opts.captures,
-            scan: opts.scan,
-        };
+    pub fn translate_cached(
+        &self,
+        pattern: &str,
+        opts: impl Into<BufferOpts>,
+    ) -> Option<vimregex::Translated> {
+        let key = (pattern.to_string(), opts.into());
         if let Some(t) = self.trans_cache.borrow().get(&key) {
             return Some(t.clone());
         }
-        let t = translate(pattern, opts).ok()?;
+        let t = translate_buffer(pattern, &key.1).ok()?;
         cache_put(&self.trans_cache, key, t.clone());
         Some(t)
     }
@@ -788,13 +824,28 @@ impl State {
 
     /// Compile a pattern that may carry prefix-check obligations.
     /// Returns (compiled main, checks, main pattern string).
-    pub fn compile_checked(&self, pattern: &str, opts: &Opts) -> Option<CheckedPattern> {
+    pub fn compile_checked(
+        &self,
+        pattern: &str,
+        opts: impl Into<BufferOpts>,
+    ) -> Option<CheckedPattern> {
         let t = self.translate_cached(pattern, opts)?;
         let main = self.compile_fancy(&t.pattern)?;
         let mut checks = Vec::with_capacity(t.prefix_checks.len());
         for c in &t.prefix_checks {
             let anchored = format!(r"(?:{})\z", c.pattern);
-            checks.push((self.compile_fancy(&anchored)?, c.neg));
+            let prefix = self.compile_fancy(&anchored)?;
+            checks.push(if c.shifts_start {
+                // \K reports the visible start chosen while matching the
+                // entire expression, including any suffix lookahead.
+                let whole = self.compile_fancy(&format!(r"{}\K{}", c.pattern, t.pattern))?;
+                CheckedPrefix::MatchStart { prefix, whole }
+            } else {
+                CheckedPrefix::Lookbehind {
+                    regex: prefix,
+                    negated: c.neg,
+                }
+            });
         }
         Some((main, checks, t.pattern))
     }
@@ -826,112 +877,172 @@ fn buf_option(buf: &Buffer, name: &str) -> String {
     crate::nvimrs::option_string(name, buf.handle(), 0).unwrap_or_default()
 }
 
-/// Build the word character class from &iskeyword.
-pub fn word_class(isk: &str) -> String {
-    if isk.is_empty() {
-        return r"\w".to_string();
-    }
-    let mut include: Vec<(u32, u32)> = Vec::new();
-    let mut exclude: Vec<(u32, u32)> = Vec::new();
-    for item in isk.split(',') {
-        if item.is_empty() {
-            continue;
-        }
-        let (neg, item) = match item.strip_prefix('^') {
-            Some(rest) if !rest.is_empty() => (true, rest),
-            _ => (false, item),
-        };
-        let mut add = |a: u32, b: u32| {
-            if neg {
-                exclude.push((a, b));
-            } else {
-                include.push((a, b));
-            }
-        };
-        if item == "@" {
-            add('A' as u32, 'Z' as u32);
-            add('a' as u32, 'z' as u32);
-            continue;
-        }
-        if let Some((a, b)) = item.split_once('-') {
-            let pa = parse_code(a);
-            let pb = parse_code(b);
-            if let (Some(pa), Some(pb)) = (pa, pb) {
-                if pa <= pb {
-                    add(pa, pb);
+/// Read only the options that can affect the buffer's rules. Plain
+/// matchpairs use none of them. Derive the dependencies at compile time
+/// so cache hits don't have to parse or scan the patterns again.
+#[derive(Default)]
+struct ClassInputs {
+    keyword: Option<(String, bool)>,
+    identifier: Option<String>,
+    filename: Option<String>,
+    printable: Option<String>,
+}
+
+fn keyword_options(buf: &Buffer) -> (String, bool) {
+    let lisp = crate::nvimrs::get_option_as("lisp", buf.handle(), 0).unwrap_or(false);
+    (buf_option(buf, "iskeyword"), lisp)
+}
+
+impl ClassInputs {
+    fn load<'a>(buf: &Buffer, rules: impl Iterator<Item = &'a str>) -> Self {
+        let mut inputs = Self::default();
+        for rule in rules {
+            // Conservative even inside bracket classes and quoted text.
+            let mut bytes = rule.bytes();
+            while let Some(b) = bytes.next() {
+                if b != b'\\' {
                     continue;
                 }
-            }
-        }
-        if let Some(c) = parse_code(item) {
-            add(c, c);
-        }
-    }
-    if include.is_empty() {
-        return r"\w".to_string();
-    }
-    // subtract exclusions
-    let mut ranges = merge_ranges(include);
-    for (a, b) in merge_ranges(exclude) {
-        let mut out: Vec<(u32, u32)> = Vec::new();
-        for (ra, rb) in ranges {
-            if rb < a || ra > b {
-                out.push((ra, rb));
-                continue;
-            }
-            if ra < a {
-                out.push((ra, a - 1));
-            }
-            if rb > b {
-                out.push((b + 1, rb));
-            }
-        }
-        ranges = out;
-    }
-    if ranges.is_empty() {
-        return r"\w".to_string();
-    }
-    let mut out = String::from("[");
-    for (a, b) in ranges {
-        if a == b {
-            push_class_char(&mut out, a);
-        } else {
-            push_class_char(&mut out, a);
-            out.push('-');
-            push_class_char(&mut out, b);
-        }
-    }
-    out.push(']');
-    out
-}
-
-fn parse_code(s: &str) -> Option<u32> {
-    if let Ok(n) = s.parse::<u32>() {
-        return Some(n);
-    }
-    let mut chars = s.chars();
-    match (chars.next(), chars.next()) {
-        (Some(c), None) => Some(c as u32),
-        _ => None,
-    }
-}
-
-fn merge_ranges(mut v: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-    if v.is_empty() {
-        return v;
-    }
-    v.sort();
-    let mut out: Vec<(u32, u32)> = Vec::new();
-    for (a, b) in v {
-        match out.last_mut() {
-            Some((_, lb)) if a <= *lb + 1 => {
-                if b > *lb {
-                    *lb = b;
+                let class = match bytes.next() {
+                    Some(b'_') => bytes.next(),
+                    other => other,
+                };
+                let option = |name| crate::nvimrs::option_string(name, 0, 0).unwrap_or_default();
+                match class {
+                    Some(b'<' | b'>' | b'k' | b'K') => {
+                        inputs.keyword.get_or_insert_with(|| keyword_options(buf));
+                    }
+                    Some(b'f' | b'F') => {
+                        inputs.filename.get_or_insert_with(|| option("isfname"));
+                    }
+                    Some(b'i' | b'I') => {
+                        inputs.identifier.get_or_insert_with(|| option("isident"));
+                    }
+                    Some(b'p' | b'P') if crate::nvimrs::before_nvim_013() => {
+                        inputs.printable.get_or_insert_with(|| option("isprint"));
+                    }
+                    _ => {}
                 }
             }
-            _ => out.push((a, b)),
         }
+        inputs
     }
+
+    fn current(&self, buf: &Buffer) -> bool {
+        let same = |value: &Option<String>, name| {
+            value
+                .as_ref()
+                .is_none_or(|v| crate::nvimrs::option_string(name, 0, 0).as_ref() == Some(v))
+        };
+        self.keyword
+            .as_ref()
+            .is_none_or(|v| &keyword_options(buf) == v)
+            && same(&self.filename, "isfname")
+            && same(&self.identifier, "isident")
+            && same(&self.printable, "isprint")
+    }
+
+    fn compile(&self) -> CharClasses {
+        let mut classes = CharClasses::default();
+        if let Some((isk, lisp)) = &self.keyword {
+            let mut table = [false; 256];
+            table[b'-' as usize] = *lisp;
+            classes.keyword = byte_class(isk, table, false);
+        }
+        classes.identifier = self.identifier.as_deref().map(word_class);
+        // Neovim starts with all Latin-1 characters above the C1 control
+        // range enabled for filenames and printing. Only 'isprint' (before
+        // 0.13) leaves printable ASCII enabled regardless of exclusions.
+        let mut latin = [false; 256];
+        latin[160..].fill(true);
+        classes.filename = self
+            .filename
+            .as_deref()
+            .map(|s| byte_class(s, latin, false));
+        classes.printable = self
+            .printable
+            .as_deref()
+            .map(|s| byte_class(s, latin, true));
+        classes
+    }
+}
+
+pub fn word_class(isk: &str) -> String {
+    byte_class(isk, [false; 256], false)
+}
+
+/// The configurable part of each character class is a byte table. Process entries
+/// in order so a later inclusion can undo an exclusion. Comma is a literal
+/// when an item is expected, including at the end of a range.
+fn byte_class(isk: &str, mut table: [bool; 256], printable: bool) -> String {
+    fn code(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<u8> {
+        let ch = chars.next()?;
+        if !ch.is_ascii_digit() {
+            return u8::try_from(ch).ok();
+        }
+        let mut value = ch as u8 - b'0';
+        while let Some(d) = chars.next_if(char::is_ascii_digit) {
+            value = value.checked_mul(10)?.checked_add(d as u8 - b'0')?;
+        }
+        Some(value)
+    }
+
+    let mut chars = isk.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        let exclude = ch == '^' && chars.clone().nth(1).is_some();
+        if exclude {
+            chars.next();
+        }
+        let Some(first) = code(&mut chars) else { break };
+        if chars.next_if_eq(&'-').is_some() {
+            let Some(last) = code(&mut chars) else { break };
+            if first <= last {
+                table[first as usize..=last as usize].fill(!exclude);
+            }
+        } else if first == b'@' {
+            // Latin-1 letters accepted by Neovim's @ shorthand.
+            for range in [
+                65..=90,
+                97..=122,
+                181..=181,
+                192..=214,
+                216..=246,
+                248..=255,
+            ] {
+                table[range].fill(!exclude);
+            }
+        } else {
+            table[first as usize] = !exclude;
+        }
+        if chars.next_if_eq(&',').is_none() {
+            break;
+        }
+        while chars.next_if_eq(&' ').is_some() {}
+    }
+    if printable {
+        table[32..=126].fill(true);
+    }
+    let mut out = String::from("[");
+    let mut i = 1;
+    while i < table.len() {
+        if table[i] {
+            let first = i;
+            while i + 1 < table.len() && table[i + 1] {
+                i += 1;
+            }
+            push_class_char(&mut out, first as u32);
+            if first != i {
+                out.push('-');
+                push_class_char(&mut out, i as u32);
+            }
+        }
+        i += 1;
+    }
+    if out.len() == 1 {
+        // A valid empty class also works in zero-width word assertions.
+        out.push_str(r"\x00&&[^\x00]");
+    }
+    out.push(']');
     out
 }
 
@@ -1000,7 +1111,6 @@ pub(crate) fn ensure_buf(ctx: &crate::engine::Ctx, ts_words: TsWords) -> Rc<BufC
         ctx.revalidate();
     }
     let matchpairs = buf_option(buf, "matchpairs");
-    let iskeyword = buf_option(buf, "iskeyword");
     let ignorecase = crate::nvimrs::Scope::Buffer(h)
         .number("match_ignorecase")
         .is_some_and(|v| v != 0);
@@ -1009,7 +1119,6 @@ pub(crate) fn ensure_buf(ctx: &crate::engine::Ctx, ts_words: TsWords) -> Rc<BufC
     (
         &match_words,
         &matchpairs,
-        &iskeyword,
         &match_skip,
         &ftc.midmap,
         ftc.nomatchpairs,
@@ -1017,14 +1126,12 @@ pub(crate) fn ensure_buf(ctx: &crate::engine::Ctx, ts_words: TsWords) -> Rc<BufC
         ts_words,
     )
         .hash(&mut hasher);
-    let hash = hasher.finish();
+    let rules_hash = hasher.finish();
 
-    {
-        let bufs = state.bufs.borrow();
-        if let Some(bc) = bufs.get(&h) {
-            if bc.src_hash == hash {
-                return Rc::clone(bc);
-            }
+    let cached = state.bufs.borrow().get(&h).cloned();
+    if let Some(bc) = cached {
+        if bc.rules_hash == rules_hash && bc.class_inputs.current(buf) {
+            return bc;
         }
     }
 
@@ -1037,7 +1144,17 @@ pub(crate) fn ensure_buf(ctx: &crate::engine::Ctx, ts_words: TsWords) -> Rc<BufC
             .collect();
         match_words = Cow::Owned(kept.join(","));
     }
-    let word = word_class(&iskeyword);
+    let mid_patterns = ftc
+        .midmap
+        .iter()
+        .flatten()
+        .flat_map(|(syn, word)| [syn.as_str(), word.as_str()]);
+    let rules = [match_words.as_ref(), match_skip.as_ref()]
+        .into_iter()
+        .chain(mid_patterns);
+    let class_inputs = ClassInputs::load(buf, rules);
+    let classes = Rc::new(class_inputs.compile());
+    classes.hash(&mut hasher);
     let lists = init_delim_lists(&ParseInput {
         match_words: &match_words,
         matchpairs: &matchpairs,
@@ -1045,14 +1162,14 @@ pub(crate) fn ensure_buf(ctx: &crate::engine::Ctx, ts_words: TsWords) -> Rc<BufC
         midmap: ftc.midmap.clone(),
     });
 
-    let opts_scan = Opts {
-        word: word.clone(),
+    let opts_scan = BufferOpts {
+        word: Rc::clone(&classes),
         ignorecase,
         captures: false,
         scan: false,
     };
-    let opts_class = Opts {
-        word: word.clone(),
+    let opts_class = BufferOpts {
+        word: Rc::clone(&classes),
         ignorecase,
         captures: true,
         scan: false,
@@ -1094,84 +1211,7 @@ pub(crate) fn ensure_buf(ctx: &crate::engine::Ctx, ts_words: TsWords) -> Rc<BufC
         });
     }
 
-    // union scan regexes per side query
-    let mut unions = HashMap::new();
-    for q in SideQuery::ALL {
-        let mut parts: Vec<&str> = Vec::new();
-        let mut fast_parts: Vec<&str> = Vec::new();
-        let mut exotic_parts: Vec<&str> = Vec::new();
-        let mut punctuation = Some(vimregex::FirstBytes::empty());
-        let mut max_bytes = Some(0);
-        for cset in &sets {
-            for &side in q.sides() {
-                let n_words = if side == Side::Mid {
-                    cset.mids.len()
-                } else {
-                    1
-                };
-                for mid_id in 1..=n_words {
-                    let cw = match cset.word(side, mid_id) {
-                        Some(w) => w,
-                        None => continue,
-                    };
-                    if cw.scan.is_none() || cw.main.is_empty() {
-                        continue;
-                    }
-                    max_bytes = max_bytes.zip(cw.max_bytes).map(|(a, b)| a.max(b));
-                    if let Some(bytes) = &mut punctuation {
-                        if let Some(b) = cw.punctuation() {
-                            bytes.insert(b);
-                        } else {
-                            punctuation = None;
-                        }
-                    }
-                    parts.push(&cw.main);
-                    match cw.fast_main.as_deref() {
-                        Some(fm) => fast_parts.push(fm),
-                        None => exotic_parts.push(&cw.main),
-                    }
-                }
-            }
-        }
-        let join = |ps: &[&str]| {
-            ps.iter()
-                .map(|p| format!("(?:{p})"))
-                .collect::<Vec<_>>()
-                .join("|")
-        };
-        let re = if parts.is_empty() {
-            None
-        } else {
-            state.compile_fancy(&join(&parts))
-        };
-        let fast = if fast_parts.is_empty() {
-            None
-        } else {
-            state.compile_fast(&join(&fast_parts))
-        };
-        let exotic = if fast.is_none() && !fast_parts.is_empty() {
-            // A union may exceed the DFA size limit even if its parts compile.
-            re.clone()
-        } else if exotic_parts.is_empty() {
-            None
-        } else {
-            state.compile_fancy(&join(&exotic_parts))
-        };
-        let empty = re.is_none() && fast.is_none() && exotic.is_none();
-        unions.insert(
-            q,
-            Union {
-                re,
-                max_bytes,
-                fast,
-                exotic,
-                punctuation,
-                empty,
-            },
-        );
-    }
-
-    let skip = compile_skip(&match_skip, &word);
+    let skip = compile_buffer_skip(&match_skip, &opts_scan);
     let mut mid_rules = Vec::new();
     let mut mid_default = None;
     if let Some(mm) = &lists.midmap {
@@ -1179,57 +1219,10 @@ pub(crate) fn ensure_buf(ctx: &crate::engine::Ctx, ts_words: TsWords) -> Rc<BufC
             mid_rules.push(MidRule {
                 syntax: state.compile(syntax, &opts_scan),
                 word: state.compile(pat, &opts_scan),
-                skip: MidSkip::compile_skip1(syntax, pat, &word),
+                skip: MidSkip::compile_buffer_skip1(syntax, pat, &opts_scan),
             });
         }
-        mid_default = MidSkip::compile_skip2(&mm.strike, &word);
-    }
-
-    // classify candidate dispatch: words that can match at a position,
-    // indexed by the position's first byte, in classify order
-    let mut dispatch = HashMap::new();
-    for q in SideQuery::ALL {
-        let mut by_byte: Vec<Vec<WordRef>> = vec![Vec::new(); 256];
-        let mut all: Vec<WordRef> = Vec::new();
-        for (si, cset) in sets.iter().enumerate() {
-            for &side in q.sides() {
-                let n_words = if side == Side::Mid {
-                    cset.mids.len()
-                } else {
-                    1
-                };
-                for mid_id in 1..=n_words {
-                    let cw = match cset.word(side, mid_id) {
-                        Some(w) => w,
-                        None => continue,
-                    };
-                    if cw.classify.is_none() {
-                        continue;
-                    }
-                    let wref = WordRef {
-                        set: si,
-                        side,
-                        mid_id,
-                    };
-                    all.push(wref);
-                    match cw.first {
-                        None => {
-                            for v in by_byte.iter_mut() {
-                                v.push(wref);
-                            }
-                        }
-                        Some(fb) => {
-                            for (b, entries) in by_byte.iter_mut().enumerate() {
-                                if fb.contains(b as u8) {
-                                    entries.push(wref);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        dispatch.insert(q, Dispatch { by_byte, all });
+        mid_default = MidSkip::compile_buffer_skip2(&mm.strike, &opts_scan);
     }
 
     let compiled = Rc::new(BufCompiled {
@@ -1243,22 +1236,149 @@ pub(crate) fn ensure_buf(ctx: &crate::engine::Ctx, ts_words: TsWords) -> Rc<BufC
         mid_default,
         lists,
         sets,
-        unions,
-        dispatch,
-        word,
+        dispatch: Default::default(),
+        classes,
+        class_inputs,
         ignorecase,
         skip,
-        src_hash: hash,
+        rules_hash,
+        src_hash: hasher.finish(),
     });
     state.bufs.borrow_mut().insert(h, Rc::clone(&compiled));
     compiled
 }
 
+impl Dispatch {
+    fn new(sets: &[CompiledSet], query: SideQuery) -> Self {
+        let mut by_byte = vec![Vec::new(); 256];
+        let mut all = Vec::new();
+        let mut punctuation = Some(vimregex::FirstBytes::empty());
+        let mut max_bytes = Some(0);
+        for (set, cset) in sets.iter().enumerate() {
+            for &side in query.sides() {
+                let count = if side == Side::Mid {
+                    cset.mids.len()
+                } else {
+                    1
+                };
+                for mid_id in 1..=count {
+                    let Some(word) = cset.word(side, mid_id) else {
+                        continue;
+                    };
+                    if word.classify.is_none() || word.scan.is_none() || word.main.is_empty() {
+                        continue;
+                    }
+                    max_bytes = max_bytes.zip(word.max_bytes).map(|(a, b)| a.max(b));
+                    if let Some(bytes) = &mut punctuation {
+                        if let Some(byte) = word.punctuation() {
+                            bytes.insert(byte);
+                        } else {
+                            punctuation = None;
+                        }
+                    }
+                    let slot = WordRef { set, side, mid_id };
+                    all.push(slot);
+                    for (byte, entries) in by_byte.iter_mut().enumerate() {
+                        if word.first.is_none_or(|fb| fb.contains(byte as u8)) {
+                            entries.push(slot);
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            by_byte,
+            all,
+            punctuation,
+            max_bytes,
+            union: OnceCell::new(),
+        }
+    }
+
+    /// Current lookups and direct punctuation scans need no union regexes.
+    pub(crate) fn union(&self, ctx: &crate::engine::Ctx) -> &Union {
+        self.union.get_or_init(|| {
+            let sets = &ctx.compiled().sets;
+            let words = self
+                .all
+                .iter()
+                .filter_map(|slot| sets[slot.set].word(slot.side, slot.mid_id));
+            Union::compile(ctx.state, words)
+        })
+    }
+}
+
+impl Union {
+    fn compile<'a>(state: &State, words: impl Iterator<Item = &'a CompiledWord>) -> Self {
+        let mut parts: Vec<&str> = Vec::new();
+        let mut fast_parts: Vec<&str> = Vec::new();
+        let mut exotic_parts: Vec<&str> = Vec::new();
+        let mut markers = Vec::new();
+        let mut remaining = Vec::new();
+        for cw in words {
+            parts.push(&cw.main);
+            let Some(fast) = cw.fast.as_deref() else {
+                exotic_parts.push(&cw.main);
+                continue;
+            };
+            fast_parts.push(fast.as_str());
+            let marker = match &cw.start {
+                vimregex::StartHint::AfterByte(b) => char::from(*b).to_string(),
+                vimregex::StartHint::Requires(s) => s.clone(),
+                _ => {
+                    remaining.push(fast.as_str());
+                    continue;
+                }
+            };
+            if !markers.contains(&marker) {
+                markers.push(marker);
+            }
+        }
+        let join = |ps: &[&str]| {
+            ps.iter()
+                .map(|p| format!("(?:{p})"))
+                .collect::<Vec<_>>()
+                .join("|")
+        };
+        let fast = if fast_parts.is_empty() {
+            None
+        } else {
+            state.compile_fast(&join(&fast_parts))
+        };
+        let unmarked = if fast.is_none() || markers.is_empty() {
+            None
+        } else if remaining.is_empty() {
+            Some(Unmarked {
+                markers,
+                remaining: None,
+            })
+        } else {
+            state.compile_fast(&join(&remaining)).map(|re| Unmarked {
+                markers,
+                remaining: Some(re),
+            })
+        };
+        let exotic = if fast.is_none() && !fast_parts.is_empty() {
+            // A union may exceed the DFA size limit even if its parts compile.
+            state.compile_fancy(&join(&parts))
+        } else if exotic_parts.is_empty() {
+            None
+        } else {
+            state.compile_fancy(&join(&exotic_parts))
+        };
+        Self {
+            fast,
+            unmarked,
+            exotic,
+        }
+    }
+}
+
 fn compile_word(
     state: &State,
     vim: &str,
-    opts_scan: &Opts,
-    opts_class: &Opts,
+    opts_scan: &BufferOpts,
+    opts_class: &BufferOpts,
     extra_idx: usize,
     two: &RegexTwo,
 ) -> CompiledWord {
@@ -1267,6 +1387,7 @@ fn compile_word(
             vim: String::new(),
             main: String::new(),
             max_bytes: None,
+            start: Default::default(),
             scan: None,
             classify: None,
             checks: vec![],
@@ -1275,15 +1396,22 @@ fn compile_word(
             has_hlend: false,
             syntax: None,
             first: None,
-            fast_main: None,
+            fast: None,
             lit_prefix: None,
             req_lits: vec![],
             hlend_req_lits: vec![],
         };
     }
-    let (main, max_bytes) = state
+    let (main, max_bytes, start, req_lits) = state
         .translate_cached(vim, opts_scan)
-        .map(|t| (t.pattern, t.max_bytes))
+        .map(|t| {
+            (
+                t.pattern,
+                t.max_bytes,
+                t.start,
+                positive_check_lits(&t.prefix_checks),
+            )
+        })
         .unwrap_or_default();
     let scan = if main.is_empty() {
         None
@@ -1297,25 +1425,29 @@ fn compile_word(
     };
     let first = vimregex::first_bytes(vim, opts_scan.ignorecase);
     let lit_prefix = vimregex::literal_prefix(vim, opts_class.ignorecase, 16);
-    let req_lits = positive_check_lits(vim, opts_class);
-    let fast_main = {
+    let fast = {
         let mut o = opts_scan.clone();
         o.scan = true;
         state
             .translate_cached(vim, &o)
-            .map(|t| t.pattern)
-            .filter(|p| state.compile_fast(p).is_some())
+            .and_then(|t| state.compile_fast(&t.pattern))
     };
 
     let extra = two.extra_list.get(extra_idx);
     let has_hlend = extra.is_some_and(|e| e.contains_key("hlend"));
     let syntax = extra
         .and_then(|e| e.get("syn"))
-        .map(|arg| SyntaxConstraint::new(arg, &opts_class.word));
+        .map(|arg| SyntaxConstraint::new(arg, opts_scan));
     let (hlend_classify, hlend_checks, hlend_req_lits) = if has_hlend {
         let p = process_hlend(vim, -1);
         match state.compile_checked(&p, opts_class) {
-            Some((re, checks, _)) => (Some(re), checks, positive_check_lits(&p, opts_class)),
+            Some((re, checks, _)) => {
+                let lits = state
+                    .translate_cached(&p, opts_class)
+                    .map(|t| positive_check_lits(&t.prefix_checks))
+                    .unwrap_or_default();
+                (Some(re), checks, lits)
+            }
             None => (None, vec![], vec![]),
         }
     } else {
@@ -1326,6 +1458,7 @@ fn compile_word(
         vim: vim.to_string(),
         main,
         max_bytes,
+        start,
         scan,
         classify,
         checks,
@@ -1334,7 +1467,7 @@ fn compile_word(
         has_hlend,
         syntax,
         first,
-        fast_main,
+        fast,
         lit_prefix,
         req_lits,
         hlend_req_lits,
@@ -1377,13 +1510,9 @@ fn leading_literal(pat: &str) -> Option<String> {
 
 /// Mandatory prefix literals implied by a pattern's positive prefix-check
 /// obligations: none of them can match a line prefix lacking the literal.
-fn positive_check_lits(vim: &str, opts: &Opts) -> Vec<String> {
-    let t = match translate(vim, opts) {
-        Ok(t) => t,
-        Err(_) => return vec![],
-    };
+fn positive_check_lits(checks: &[vimregex::PrefixCheck]) -> Vec<String> {
     let mut lits = Vec::new();
-    for c in &t.prefix_checks {
+    for c in checks {
         if c.neg {
             continue;
         }
@@ -1401,7 +1530,7 @@ mod tests {
     #[test]
     fn word_class_default() {
         let c = word_class("@,48-57,_,192-255");
-        assert_eq!(c, r"[0-9A-Z_a-z\u{C0}-\u{FF}]");
+        assert_eq!(c, r"[0-9A-Z_a-z\u{B5}\u{C0}-\u{FF}]");
     }
 
     #[test]
@@ -1415,7 +1544,53 @@ mod tests {
     fn word_class_exclusion() {
         // keyword chars except digits
         let c = word_class("@,^48-57");
-        assert_eq!(c, "[A-Za-z]");
+        let re = Regex::new(&c).unwrap();
+        assert!(re.is_match("a").unwrap() && re.is_match("ü").unwrap());
+        assert!(!re.is_match("5").unwrap());
+    }
+
+    #[test]
+    fn word_class_preserves_order_and_literal_commas() {
+        for (isk, present, absent) in [
+            ("@,^a-z,a,_,48-57,^50-57", "aA_01", "z29"),
+            ("@,,,_", "a,_", "0-"),
+            ("@, 48-57,  _, ^a-z", "A_47", "a, "),
+            ("+-,", "+,", "-."),
+            ("@-@,^^,^", "@^", "a,"),
+            ("^a", "", "aZ9"),
+            ("", "", "aZ9"),
+        ] {
+            let re = Regex::new(&word_class(isk)).unwrap();
+            for c in present.chars().chain(absent.chars()) {
+                assert_eq!(
+                    re.is_match(&c.to_string()).unwrap(),
+                    present.contains(c),
+                    "{isk:?}, {c:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn optional_classes_apply_defaults_before_exclusions() {
+        let classes = ClassInputs {
+            keyword: Some(("^-".into(), true)),
+            identifier: Some("48-57".into()),
+            filename: Some("^162-255,_".into()),
+            printable: Some("^1-255,9".into()),
+        }
+        .compile();
+        for (class, included, excluded) in [
+            (&classes.keyword, "", "-"),
+            (classes.identifier.as_ref().unwrap(), "37", "A-"),
+            (classes.filename.as_ref().unwrap(), "_\u{a1}", "Aé"),
+            (classes.printable.as_ref().unwrap(), " 0A~\t", "é\x7f"),
+        ] {
+            let re = Regex::new(class).unwrap();
+            for ch in included.chars().chain(excluded.chars()) {
+                assert_eq!(re.is_match(&ch.to_string()).unwrap(), included.contains(ch));
+            }
+        }
     }
 
     #[test]

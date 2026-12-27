@@ -36,6 +36,7 @@ if engine == 'rs' then
     return m.get_matching_at(c[1], c[2] + 1, false)
   end
   api.is_ts = function(d) return d and d.set < 0 end
+  api.has_pair = function(r) return r and #r.delims >= 2 end
   api.highlight = function() m.highlight(true) end
 else
   vim.api.nvim_exec([[
@@ -47,13 +48,13 @@ else
       call matchup#perf#timeout_start(100000000)
       let l:d = matchup#delim#get_current('all', 'both_all', {})
       if empty(l:d) | return 0 | endif
-      call matchup#delim#get_matching(l:d, {})
-      return 1
+      return len(matchup#delim#get_matching(l:d, {}))
     endfunction
   ]], false)
   api.current = function() return vim.fn.TsCur() end
   api.is_ts = function(d) return d == 1 end
-  api.matching = function() vim.fn.TsMat() end
+  api.matching = function() return vim.fn.TsMat() end
+  api.has_pair = function(n) return n >= 2 end
   api.highlight = function() vim.fn['matchup#matchparen#update']() end
 end
 
@@ -70,15 +71,19 @@ end
 
 local results = {}
 local function run_op(opname, before, fn)
+  local valid = ({ ts_current = api.is_ts, ts_matching = api.has_pair })[opname]
   before(1)
-  fn()
-  fn() -- second warm-up: first call includes the cold parse
+  for _ = 1, 2 do
+    local result = fn()
+    assert(not valid or valid(result), 'invalid ' .. opname .. ' in ' .. fname)
+  end
   local ts = {}
   for i = 1, iters do
     before(i)
     local t0 = vim.uv.hrtime()
-    fn()
+    local result = fn()
     ts[#ts + 1] = (vim.uv.hrtime() - t0) / 1e6
+    assert(not valid or valid(result), 'invalid ' .. opname .. ' in ' .. fname)
   end
   local s = stats(ts)
   s.file = fname

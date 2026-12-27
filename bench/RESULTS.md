@@ -1,135 +1,147 @@
-# nvim-matchup-rs benchmarks
+# Classic matching benchmarks
 
-Classic-engine Rust rewrite (nvim-oxi + fancy-regex) vs the original vim-matchup vimscript engine, measured in two separate headless nvim instances over identical buffers.
+Run `make bench` after generating the fixtures with `python3 bench/gen.py`.
+Each engine runs in a separate headless Neovim process with the same buffers.
+Both processes disable Tree-sitter, syntax highlighting and offscreen previews.
+The driver checks the active engine on each fixture and verifies the number of
+delimiters returned by every raw lookup. Both engines must agree on that count.
 
 ## Environment
 
-- neovim 0.13.0-dev (headless, `--clean -u NONE`)
-- cpu: Intel(R) Core(TM) i5-10210U CPU @ 1.60GHz
-- os: Linux 6.18.40.1-microsoft-standard-WSL2
-- rust: release profile (lto, opt-level 3, codegen-units 1)
-- treesitter engine disabled on both sides (`g:matchup_treesitter_enabled = 0`); offscreen rendering disabled (`g:matchup_matchparen_offscreen = {}`) so the highlight op measures the core cycle
-- syntax highlighting off in headless runs: `synID()` is empty, so `b:match_skip` syntax filtering is inactive on both sides; this isolates engine regex/scan performance
+- Neovim 0.14.0-dev+g2e57153ec4 with `--clean -u NONE`
+- Intel(R) Xeon(R) CPU E5-2682 v4 @ 2.50GHz
+- Linux 3.10.0-327.ali2017.alios7.x86_64
+- Rust release build with LTO and one code generation unit
+- Reference engine from vim-matchup `0106b1a`
 
-## Method
+## Reading the results
 
-- fixtures (`bench/gen.py`): synthetic nested vim/C/lua at ~2k/10k/50k lines - one outer block containing S sibling nested blocks plus a cursor-target line - and a real 50k-line vimscript file (concatenated nvim runtime syntax files)
-- ops, each one end-to-end call per iteration:
-  - `matching_outer` / `matching_middle`: get_current + get_matching at the outermost / a middle delimiter (full-file depth scan)
-  - `surrounding_deep`: get_surrounding from the target line inside the outermost block (walks back past every sibling block). On the 50k synthetic fixtures the outer block sits beyond the search bound (`delim_stopline`), so both engines return not-found there (verified to agree: rust nil, orig empty) - the large ratios reflect the bounded backward-walk speed, not a found-pair speedup. The real 50k vimscript file stays within the bound, so both sides do the full walk there
-  - `highlight`: full matchparen cycle incl. extmark writes (cursor alternates between two positions per iteration)
-  - `motion_unmatched`: `[%`-style motion from the target line (cursor reset each iteration, outside the timed region)
-- 1 warm-up iteration, then 50 (2k files) / 30 (10k) / 6 (50k) / 3 (real 50k file) timed iterations via `vim.uv.hrtime()`; median and p95 reported. The 50k counts are low because the original engine's surrounding_deep costs ~1-89s per call there, so more iterations would not finish
-- raw engine ops run with the timeout budget disabled on both sides (`matchup#perf#timeout_start(0)`); highlight and motion use their normal budgets
+- The delimiter count distinguishes a missed search (0), a starting token
+  alone (1) and a complete pair (2). An em dash marks a rendering or motion
+  operation that does not return a list of delimiters.
+- The synthetic files contain one outer block with many sibling blocks. The outer
+  pair exceeds the default 1,500-line search limit at every size. `matching_outer`
+  returns just its starting token and `surrounding_deep` finds no enclosing pair.
+  `matching_middle` finds a complete pair within the limit.
+- These are warm measurements on unchanged text. Repeated enclosing searches
+  can reuse the positions of completed siblings and previously unmatched tokens.
+  The first search after an edit must check those positions again.
+- The real Vim file combines Neovim runtime syntax files. Results depend on the
+  installed runtime. Use `make bench-local` to time a verified 25,000-line match.
+- `highlight` alternates between the middle and deep positions. `motion_unmatched`
+  starts at the deep position. Both use normal timeouts, so a timed operation
+  can finish without finding a match. Raw lookups have no timeout.
+- Each row includes one untimed warm-up followed by 50, 30 or 6 iterations for
+  the 2k, 10k and 50k synthetic files, or 3 iterations for the real file.
+  With 3 or 6 iterations the 95th percentile is the slowest observation.
+  Speedup divides the reference median by the Rust median.
 
 ## nested_c_10k.c
 
-| op | orig median (ms) | rust median (ms) | speedup | orig p95 (ms) | rust p95 (ms) |
-|---|---:|---:|---:|---:|---:|
-| matching_outer | 0.31 | 0.02 | 19.7x | 0.39 | 0.05 |
-| matching_middle | 0.31 | 0.07 | 4.5x | 0.36 | 0.15 |
-| surrounding_deep | 825.71 | 89.83 | 9.2x | 1,268.43 | 110.35 |
-| highlight | 0.64 | 0.12 | 5.5x | 1.00 | 0.29 |
-| motion_unmatched | 757.72 | 93.32 | 8.1x | 759.05 | 110.09 |
+| Operation | Delimiters | vim-matchup median (ms) | Rust median (ms) | Speedup | vim-matchup p95 (ms) | Rust p95 (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| matching_outer | 1 | 14.1918 | 0.0362 | 391.8× | 14.7140 | 0.0563 |
+| matching_middle | 2 | 4.0261 | 0.0096 | 419.4× | 4.1766 | 0.0253 |
+| surrounding_deep | 0 | 531.3651 | 0.0133 | 39,820.5× | 533.1335 | 0.0264 |
+| highlight | — | 0.5691 | 0.0153 | 37.2× | 2.8114 | 0.0374 |
+| motion_unmatched | — | 551.7827 | 0.0243 | 22,688.4× | 554.6767 | 0.0449 |
 
 ## nested_c_2k.c
 
-| op | orig median (ms) | rust median (ms) | speedup | orig p95 (ms) | rust p95 (ms) |
-|---|---:|---:|---:|---:|---:|
-| matching_outer | 0.44 | 0.01 | 30.6x | 0.66 | 0.05 |
-| matching_middle | 0.38 | 0.09 | 4.1x | 0.68 | 0.16 |
-| surrounding_deep | 179.22 | 19.59 | 9.1x | 202.81 | 25.66 |
-| highlight | 0.56 | 0.08 | 6.8x | 0.83 | 0.16 |
-| motion_unmatched | 181.59 | 27.09 | 6.7x | 206.28 | 36.30 |
+| Operation | Delimiters | vim-matchup median (ms) | Rust median (ms) | Speedup | vim-matchup p95 (ms) | Rust p95 (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| matching_outer | 1 | 7.4400 | 0.0362 | 205.5× | 7.5839 | 0.0469 |
+| matching_middle | 2 | 2.2064 | 0.0098 | 224.6× | 2.2998 | 0.0132 |
+| surrounding_deep | 0 | 111.0172 | 0.0133 | 8,339.6× | 111.6369 | 0.0210 |
+| highlight | — | 0.5732 | 0.0154 | 37.2× | 2.7903 | 0.0268 |
+| motion_unmatched | — | 115.2446 | 0.0241 | 4,782.7× | 115.6918 | 0.0324 |
 
 ## nested_c_50k.c
 
-| op | orig median (ms) | rust median (ms) | speedup | orig p95 (ms) | rust p95 (ms) |
-|---|---:|---:|---:|---:|---:|
-| matching_outer | 0.33 | 0.02 | 20.7x | 0.38 | 0.09 |
-| matching_middle | 0.36 | 0.13 | 2.7x | 0.45 | 0.31 |
-| surrounding_deep | 5,443.00 | 13.83 | 393.5x | 5,655.26 | 20.68 |
-| highlight | 0.53 | 0.66 | 0.8x | 0.57 | 0.96 |
-| motion_unmatched | 755.77 | 11.73 | 64.4x | 756.41 | 13.86 |
+| Operation | Delimiters | vim-matchup median (ms) | Rust median (ms) | Speedup | vim-matchup p95 (ms) | Rust p95 (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| matching_outer | 1 | 7.3295 | 0.0370 | 198.3× | 7.3634 | 0.0431 |
+| matching_middle | 2 | 2.1996 | 0.0102 | 216.2× | 2.2674 | 0.0189 |
+| surrounding_deep | 0 | 2,615.7006 | 0.0141 | 185,774.2× | 2,643.5033 | 0.0207 |
+| highlight | — | 0.5410 | 0.0155 | 34.9× | 2.7690 | 0.0355 |
+| motion_unmatched | — | 758.4676 | 0.0248 | 30,622.9× | 758.6821 | 0.0263 |
 
 ## nested_lua_10k.lua
 
-| op | orig median (ms) | rust median (ms) | speedup | orig p95 (ms) | rust p95 (ms) |
-|---|---:|---:|---:|---:|---:|
-| matching_outer | 0.36 | 0.03 | 11.6x | 0.69 | 0.09 |
-| matching_middle | 2.86 | 0.22 | 13.3x | 3.65 | 0.35 |
-| surrounding_deep | 718.43 | 45.24 | 15.9x | 923.89 | 63.62 |
-| highlight | 1.78 | 0.09 | 19.3x | 4.18 | 0.40 |
-| motion_unmatched | 756.24 | 56.68 | 13.3x | 758.07 | 72.44 |
+| Operation | Delimiters | vim-matchup median (ms) | Rust median (ms) | Speedup | vim-matchup p95 (ms) | Rust p95 (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| matching_outer | 1 | 10.1418 | 0.1219 | 83.2× | 10.3970 | 0.1327 |
+| matching_middle | 2 | 2.7000 | 0.0158 | 171.3× | 2.8617 | 0.0205 |
+| surrounding_deep | 0 | 571.3840 | 0.0087 | 65,767.0× | 573.8176 | 0.0185 |
+| highlight | — | 0.5762 | 0.0148 | 39.0× | 3.2768 | 0.0314 |
+| motion_unmatched | — | 597.0044 | 0.0146 | 41,003.1× | 600.4769 | 0.0184 |
 
 ## nested_lua_2k.lua
 
-| op | orig median (ms) | rust median (ms) | speedup | orig p95 (ms) | rust p95 (ms) |
-|---|---:|---:|---:|---:|---:|
-| matching_outer | 0.36 | 0.03 | 12.2x | 0.49 | 0.06 |
-| matching_middle | 3.26 | 0.19 | 16.8x | 4.06 | 0.28 |
-| surrounding_deep | 169.19 | 8.96 | 18.9x | 208.89 | 12.72 |
-| highlight | 1.32 | 0.21 | 6.3x | 4.74 | 0.54 |
-| motion_unmatched | 168.21 | 11.42 | 14.7x | 244.70 | 15.35 |
+| Operation | Delimiters | vim-matchup median (ms) | Rust median (ms) | Speedup | vim-matchup p95 (ms) | Rust p95 (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| matching_outer | 1 | 10.1261 | 0.1220 | 83.0× | 10.2843 | 0.1502 |
+| matching_middle | 2 | 2.6699 | 0.0159 | 168.2× | 2.7608 | 0.0233 |
+| surrounding_deep | 0 | 120.6795 | 0.0087 | 13,864.8× | 121.2004 | 0.0095 |
+| highlight | — | 0.5674 | 0.0132 | 43.0× | 3.2666 | 0.0272 |
+| motion_unmatched | — | 126.7442 | 0.0146 | 8,657.4× | 127.2242 | 0.0155 |
 
 ## nested_lua_50k.lua
 
-| op | orig median (ms) | rust median (ms) | speedup | orig p95 (ms) | rust p95 (ms) |
-|---|---:|---:|---:|---:|---:|
-| matching_outer | 0.34 | 0.06 | 5.9x | 0.42 | 0.08 |
-| matching_middle | 2.92 | 0.23 | 12.7x | 2.96 | 0.42 |
-| surrounding_deep | 3,769.73 | 6.65 | 567.0x | 4,003.32 | 8.42 |
-| highlight | 0.57 | 0.47 | 1.2x | 3.10 | 1.40 |
-| motion_unmatched | 756.31 | 8.83 | 85.7x | 757.33 | 10.19 |
+| Operation | Delimiters | vim-matchup median (ms) | Rust median (ms) | Speedup | vim-matchup p95 (ms) | Rust p95 (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| matching_outer | 1 | 10.2148 | 0.1232 | 82.9× | 10.3786 | 0.1319 |
+| matching_middle | 2 | 2.7134 | 0.0168 | 161.5× | 2.7470 | 0.0201 |
+| surrounding_deep | 0 | 2,841.7757 | 0.0093 | 306,754.7× | 2,845.1432 | 0.0169 |
+| highlight | — | 0.5493 | 0.0135 | 40.6× | 3.4386 | 0.0476 |
+| motion_unmatched | — | 755.8095 | 0.0147 | 51,290.0× | 756.5014 | 0.0168 |
 
 ## nested_vim_10k.vim
 
-| op | orig median (ms) | rust median (ms) | speedup | orig p95 (ms) | rust p95 (ms) |
-|---|---:|---:|---:|---:|---:|
-| matching_outer | 12.69 | 13.73 | 0.9x | 21.09 | 19.46 |
-| matching_middle | 5.84 | 1.26 | 4.6x | 6.60 | 1.79 |
-| surrounding_deep | 1,047.42 | 199.87 | 5.2x | 1,278.33 | 292.71 |
-| highlight | 1.53 | 0.51 | 3.0x | 6.87 | 2.27 |
-| motion_unmatched | 754.76 | 242.03 | 3.1x | 756.14 | 268.43 |
+| Operation | Delimiters | vim-matchup median (ms) | Rust median (ms) | Speedup | vim-matchup p95 (ms) | Rust p95 (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| matching_outer | 1 | 10.6649 | 0.1041 | 102.5× | 11.0961 | 0.1198 |
+| matching_middle | 2 | 3.7356 | 0.0186 | 200.7× | 4.0062 | 0.0265 |
+| surrounding_deep | 0 | 758.5076 | 0.0096 | 79,011.2× | 808.5564 | 0.0175 |
+| highlight | — | 0.7457 | 0.0185 | 40.4× | 4.4053 | 0.0351 |
+| motion_unmatched | — | 755.0696 | 0.0156 | 48,352.3× | 755.8277 | 0.0159 |
 
 ## nested_vim_2k.vim
 
-| op | orig median (ms) | rust median (ms) | speedup | orig p95 (ms) | rust p95 (ms) |
-|---|---:|---:|---:|---:|---:|
-| matching_outer | 13.26 | 11.81 | 1.1x | 16.35 | 14.57 |
-| matching_middle | 5.21 | 1.11 | 4.7x | 5.95 | 1.36 |
-| surrounding_deep | 284.27 | 120.02 | 2.4x | 393.19 | 151.79 |
-| highlight | 0.86 | 1.54 | 0.6x | 4.83 | 4.12 |
-| motion_unmatched | 255.23 | 112.93 | 2.3x | 290.48 | 160.27 |
+| Operation | Delimiters | vim-matchup median (ms) | Rust median (ms) | Speedup | vim-matchup p95 (ms) | Rust p95 (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| matching_outer | 1 | 10.6747 | 0.1043 | 102.4× | 10.9377 | 0.1132 |
+| matching_middle | 2 | 3.7438 | 0.0180 | 208.5× | 3.8953 | 0.0225 |
+| surrounding_deep | 0 | 166.9227 | 0.0096 | 17,475.2× | 167.7072 | 0.0106 |
+| highlight | — | 0.7514 | 0.0178 | 42.3× | 4.4388 | 0.0285 |
+| motion_unmatched | — | 175.9137 | 0.0155 | 11,346.3× | 176.7657 | 0.0161 |
 
 ## nested_vim_50k.vim
 
-| op | orig median (ms) | rust median (ms) | speedup | orig p95 (ms) | rust p95 (ms) |
-|---|---:|---:|---:|---:|---:|
-| matching_outer | 12.26 | 13.05 | 0.9x | 19.16 | 17.47 |
-| matching_middle | 5.25 | 1.52 | 3.5x | 6.23 | 1.82 |
-| surrounding_deep | 8,838.64 | 15.24 | 580.0x | 9,484.97 | 16.27 |
-| highlight | 1.21 | 0.75 | 1.6x | 27.87 | 2.08 |
-| motion_unmatched | 753.32 | 16.99 | 44.3x | 761.40 | 20.68 |
+| Operation | Delimiters | vim-matchup median (ms) | Rust median (ms) | Speedup | vim-matchup p95 (ms) | Rust p95 (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| matching_outer | 1 | 10.6356 | 0.1100 | 96.7× | 11.7648 | 0.1138 |
+| matching_middle | 2 | 3.8000 | 0.0211 | 180.2× | 3.9569 | 0.0296 |
+| surrounding_deep | 0 | 3,784.1069 | 0.0096 | 392,868.2× | 3,803.1454 | 0.0196 |
+| highlight | — | 0.7502 | 0.0187 | 40.2× | 4.4620 | 0.0564 |
+| motion_unmatched | — | 754.8929 | 0.0153 | 49,300.7× | 755.3188 | 0.0172 |
 
 ## real_vim_50k.vim
 
-| op | orig median (ms) | rust median (ms) | speedup | orig p95 (ms) | rust p95 (ms) |
-|---|---:|---:|---:|---:|---:|
-| matching_outer | 2.82 | 1.88 | 1.5x | 2.90 | 2.01 |
-| matching_middle | 2.64 | 0.67 | 4.0x | 2.76 | 0.76 |
-| surrounding_deep | 75,772.60 | 27,602.97 | 2.7x | 77,564.89 | 27,926.51 |
-| highlight | 0.89 | 1.47 | 0.6x | 23.63 | 25.89 |
-| motion_unmatched | 751.17 | 750.56 | 1.0x | 751.25 | 750.88 |
+| Operation | Delimiters | vim-matchup median (ms) | Rust median (ms) | Speedup | vim-matchup p95 (ms) | Rust p95 (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| matching_outer | 2 | 2.4095 | 0.0185 | 130.4× | 2.4226 | 0.0218 |
+| matching_middle | 2 | 2.5509 | 0.0125 | 204.4× | 2.5620 | 0.0164 |
+| surrounding_deep | 0 | 12,693.2300 | 0.0936 | 135,588.3× | 12,697.3973 | 0.1273 |
+| highlight | — | 1.0546 | 0.0154 | 68.4× | 3.1013 | 0.0502 |
+| motion_unmatched | — | 751.8877 | 0.1596 | 4,710.6× | 783.4227 | 0.1627 |
 
-## Summary (median speedup, geometric mean over files)
+## Geometric mean of median ratios across files
 
-| op | speedup |
+| Operation | Speedup |
 |---|---:|
-| matching_outer | 5.2x |
-| matching_middle | 5.8x |
-| surrounding_deep | 25.4x |
-| highlight | 2.4x |
-| motion_unmatched | 10.6x |
-| **overall** | **7.2x** |
-
+| matching_outer | 128.3× |
+| matching_middle | 207.2× |
+| surrounding_deep | 64,618.0× |
+| highlight | 41.6× |
+| motion_unmatched | 19,440.0× |

@@ -8,6 +8,7 @@
 //! equivalent fancy-regex pattern.
 
 use std::fmt;
+use std::rc::Rc;
 
 #[derive(Debug)]
 pub struct TranslateError(pub String);
@@ -22,11 +23,33 @@ impl std::error::Error for TranslateError {}
 
 pub type Result<T> = std::result::Result<T, TranslateError>;
 
-#[derive(Clone, Debug)]
-pub struct Opts {
-    /// Character class used for `\w`, `\k`, `\<`, `\>` (default `\w`).
-    /// Built from `&iskeyword` when it deviates from the default.
-    pub word: String,
+/// Latin-1 character classes for the current rules. The remaining Unicode
+/// characters are independent of the option values. Share the classes across
+/// all translations for a buffer, including backreference substitutions.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CharClasses {
+    pub keyword: String,
+    pub identifier: Option<String>,
+    pub filename: Option<String>,
+    pub printable: Option<String>,
+}
+
+impl Default for CharClasses {
+    fn default() -> Self {
+        Self {
+            keyword: r"\w".into(),
+            identifier: None,
+            filename: None,
+            printable: None,
+        }
+    }
+}
+
+/// Standalone callers provide the keyword class as a string. The buffer
+/// compiler shares the complete set of classes across translations.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Opts<W = String> {
+    pub word: W,
     /// Value of `b:match_ignorecase`; overridable by `\c`/`\C` in the pattern.
     pub ignorecase: bool,
     /// When false, capture groups not needed by backrefs are demoted to
@@ -35,19 +58,40 @@ pub struct Opts {
     /// Scan mode: emit a lookaround-free OVER-approximation suitable for
     /// the `regex` crate (DFA). Word boundaries, lookaheads and lookbehinds
     /// are dropped (positions they would reject are filtered later by the
-    /// exact classify patterns); backrefs and `\zs`/`\ze` fail translation
-    /// so such words keep using the fancy-regex scan union.
+    /// exact classify patterns). Backreferences are checked there too.
     pub scan: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
         Opts {
-            word: r"\w".to_string(),
+            word: r"\w".into(),
             ignorecase: false,
             captures: true,
             scan: false,
         }
+    }
+}
+
+pub type BufferOpts = Opts<Rc<CharClasses>>;
+
+impl From<&Opts> for BufferOpts {
+    fn from(opts: &Opts) -> Self {
+        Self {
+            word: Rc::new(CharClasses {
+                keyword: opts.word.clone(),
+                ..Default::default()
+            }),
+            captures: opts.captures,
+            ignorecase: opts.ignorecase,
+            scan: opts.scan,
+        }
+    }
+}
+
+impl From<&BufferOpts> for BufferOpts {
+    fn from(opts: &BufferOpts) -> Self {
+        opts.clone()
     }
 }
 
@@ -63,6 +107,13 @@ enum Quant {
     Range(u32, Option<u32>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupKind {
+    Capture,
+    NonCapture,
+    Atomic,
+}
+
 #[derive(Clone, Debug)]
 enum Node {
     Empty,
@@ -70,8 +121,13 @@ enum Node {
     Raw(String),
     /// Bracket expression, fully rendered including `[`/`]`.
     Class(String),
+    /// Vim's built-in character classes are independent of ignorecase.
+    Builtin {
+        kind: char,
+        newline: bool,
+    },
     Group {
-        capture: bool,
+        kind: GroupKind,
         alt: Vec<Node>,
     },
     /// `\%[...]` optional group.
@@ -124,6 +180,8 @@ enum Node {
 pub struct PrefixCheck {
     pub pattern: String,
     pub neg: bool,
+    /// A consuming \zs prefix shares its greediness with the visible match.
+    pub shifts_start: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -132,9 +190,79 @@ pub struct Translated {
     pub pattern: String,
     /// Conservative upper bound on the byte length of a match, when known.
     pub max_bytes: Option<usize>,
+    pub(crate) start: StartHint,
     /// Variable-width lookbehind obligations, all anchored at match start.
     pub prefix_checks: Vec<PrefixCheck>,
     pub warnings: Vec<String>,
+}
+
+/// Necessary conditions on the text before an unbounded match. They only
+/// narrow the search, the original pattern still determines the result.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum StartHint {
+    #[default]
+    Any,
+    LineStart,
+    InIndent,
+    AfterByte(u8),
+    Requires(String),
+}
+
+fn start_hint(ast: &Node, ic: bool) -> StartHint {
+    let Node::Concat(nodes) = ast else {
+        return StartHint::Any;
+    };
+    let (prefix, body, _) = extent_parts(nodes);
+    let preceding = if !prefix.is_empty() {
+        prefix
+    } else {
+        match body.first() {
+            Some(Node::AnchorStart) => return StartHint::LineStart,
+            Some(Node::Lookbehind { atom, neg: false }) => {
+                let mut node = atom.as_ref();
+                while let Node::Group { alt, .. } = node {
+                    let [only] = alt.as_slice() else {
+                        return StartHint::Any;
+                    };
+                    node = only;
+                }
+                match node {
+                    Node::Concat(v) => v.as_slice(),
+                    _ => std::slice::from_ref(node),
+                }
+            }
+            _ => return StartHint::Any,
+        }
+    };
+    match preceding {
+        [Node::AnchorStart] => StartHint::LineStart,
+        [Node::AnchorStart, Node::Quantified { atom, .. }]
+            if matches!(atom.as_ref(), Node::Builtin { kind: 's', .. }) =>
+        {
+            StartHint::InIndent
+        }
+        _ => {
+            if let Some(Node::Raw(s)) = preceding.last() {
+                if let Some(b) = raw_literal(s).filter(char::is_ascii_punctuation) {
+                    return StartHint::AfterByte(b as u8);
+                }
+            }
+            if !ic {
+                let lit: String = preceding
+                    .iter()
+                    .map_while(|n| match n {
+                        Node::Raw(s) => raw_literal(s),
+                        _ => None,
+                    })
+                    .take(16)
+                    .collect();
+                if !lit.is_empty() {
+                    return StartHint::Requires(lit);
+                }
+            }
+            StartHint::Any
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -230,7 +358,7 @@ fn fb_node(n: &Node, ic: bool) -> Option<FirstBytes> {
             Some(fb)
         }
         // bracket classes are not analyzed; be conservative
-        Node::Class(_) | Node::Backref(_) => None,
+        Node::Class(_) | Node::Builtin { .. } | Node::Backref(_) => None,
         Node::Group { alt, .. } | Node::Alt(alt) | Node::Optional { alt } => {
             let mut fb = FirstBytes::empty();
             for a in alt {
@@ -381,6 +509,8 @@ fn lp_node(n: &Node, limit: usize) -> (String, bool) {
 // Parser
 // ---------------------------------------------------------------------------
 
+const BUILTIN_CLASSES: &str = "sSdDwWkKhHaAlLuUxXoOfFiIpP";
+
 struct Parser {
     cs: Vec<char>,
     i: usize,
@@ -392,6 +522,10 @@ struct Parser {
 /// Translate a Vim magic-mode regex to a fancy-regex pattern plus any
 /// prefix-check obligations the engine must verify at the match start.
 pub fn translate(re: &str, opts: &Opts) -> Result<Translated> {
+    translate_buffer(re, &opts.into())
+}
+
+pub(crate) fn translate_buffer(re: &str, opts: &BufferOpts) -> Result<Translated> {
     let mut p = Parser {
         cs: re.chars().collect(),
         i: 0,
@@ -407,25 +541,28 @@ pub fn translate(re: &str, opts: &Opts) -> Result<Translated> {
         )));
     }
 
-    if opts.scan && contains_match_marker(&ast) {
-        // \zs/\ze move match boundaries in ways the scan emitter cannot
-        // express; such words keep using the fancy-regex scan union
+    if opts.scan && !matches!(ast, Node::Concat(_)) && contains_match_marker(&ast) {
+        // Only a top-level concatenation has a single unambiguous extent.
         return Err(TranslateError(
             r"scan mode does not support \zs/\ze".to_string(),
         ));
     }
 
-    // Collect backref numbers to decide which captures must be kept when
-    // captures are being stripped.
-    let mut backrefs = std::collections::HashSet::new();
-    collect_backrefs(&ast, &mut backrefs);
-    let max_backref = backrefs.iter().copied().max().unwrap_or(0);
+    // Preserve numbering through the highest referenced group. Scan
+    // patterns contain no backreferences and can drop all captures.
+    let max_keep_group = if opts.scan {
+        0
+    } else if opts.captures {
+        u32::MAX
+    } else {
+        max_backref(&ast)
+    };
 
     let insensitive = p.case_override.unwrap_or(opts.ignorecase);
     let mut ec = EmitCtx {
         opts,
         group: 0,
-        max_keep_group: if opts.captures { u32::MAX } else { max_backref },
+        max_keep_group,
         top: true,
         leading: true,
         insensitive,
@@ -438,33 +575,30 @@ pub fn translate(re: &str, opts: &Opts) -> Result<Translated> {
     emit(&ast, &mut out, &mut ec)?;
     Ok(Translated {
         pattern: out,
-        max_bytes: max_bytes(&ast),
+        start: start_hint(&ast, insensitive),
+        // The parts outside \zs ... \ze are assertions in the emitted
+        // pattern. Even an unbounded assertion adds no bytes to the hit.
+        max_bytes: match &ast {
+            Node::Concat(v) => sequence_bytes(extent_parts(v).1, insensitive),
+            _ => max_bytes(&ast, insensitive),
+        },
         prefix_checks: ec.prefix_checks,
         warnings: p.warnings,
     })
 }
 
-fn collect_backrefs(n: &Node, out: &mut std::collections::HashSet<u32>) {
+fn max_backref(n: &Node) -> u32 {
     match n {
-        Node::Backref(b) => {
-            out.insert(*b);
-        }
-        Node::Group { alt, .. } | Node::Optional { alt } | Node::Alt(alt) | Node::Conj(alt) => {
-            for a in alt {
-                collect_backrefs(a, out);
-            }
-        }
-        Node::Concat(v) => {
-            for a in v {
-                collect_backrefs(a, out);
-            }
-        }
+        Node::Backref(b) => *b,
+        Node::Group { alt, .. }
+        | Node::Optional { alt }
+        | Node::Alt(alt)
+        | Node::Conj(alt)
+        | Node::Concat(alt) => alt.iter().map(max_backref).max().unwrap_or(0),
         Node::Quantified { atom, .. }
         | Node::Lookahead { atom, .. }
-        | Node::Lookbehind { atom, .. } => {
-            collect_backrefs(atom, out);
-        }
-        _ => {}
+        | Node::Lookbehind { atom, .. } => max_backref(atom),
+        _ => 0,
     }
 }
 
@@ -591,12 +725,11 @@ impl Parser {
                     self.eat(k + 2);
                     (true, true)
                 } else if self.starts(">") {
-                    // Possessive `\@>`: no fancy-regex equivalent; approximate
-                    // with the plain atom.
                     self.eat(1);
-                    self.warnings
-                        .push("possessive quantifier approximated".to_string());
-                    return Ok(atom);
+                    return Ok(Node::Group {
+                        kind: GroupKind::Atomic,
+                        alt: vec![atom],
+                    });
                 } else {
                     return Err(TranslateError(format!(
                         "bad \\@ sequence at offset {}",
@@ -667,7 +800,9 @@ impl Parser {
         let mut n: u32 = 0;
         let mut digits = false;
         while matches!(self.cs.get(j), Some(c) if c.is_ascii_digit()) {
-            n = n.saturating_mul(10) + (self.cs[j] as u32 - '0' as u32);
+            n = n
+                .checked_mul(10)?
+                .checked_add(self.cs[j] as u32 - '0' as u32)?;
             digits = true;
             j += 1;
         }
@@ -675,12 +810,19 @@ impl Parser {
             min = Some(n);
         }
         let mut max = None;
+        // Some match_words definitions escape a comma to protect it
+        // from the list separator. Accept that spelling inside a count.
+        if self.cs.get(j..j + 2) == Some(&['\\', ',']) {
+            j += 1;
+        }
         if self.cs.get(j) == Some(&',') {
             j += 1;
             let mut m: u32 = 0;
             let mut mdigits = false;
             while matches!(self.cs.get(j), Some(c) if c.is_ascii_digit()) {
-                m = m.saturating_mul(10) + (self.cs[j] as u32 - '0' as u32);
+                m = m
+                    .checked_mul(10)?
+                    .checked_add(self.cs[j] as u32 - '0' as u32)?;
                 mdigits = true;
                 j += 1;
             }
@@ -689,6 +831,9 @@ impl Parser {
             }
         } else if let Some(mn) = min {
             max = Some(mn);
+        }
+        if self.cs.get(j) == Some(&'\\') {
+            j += 1;
         }
         if self.cs.get(j) != Some(&'}') {
             // Not a valid quantifier; `\{` is a literal `{`.
@@ -755,7 +900,7 @@ impl Parser {
                 let alt = self.parse_alt()?;
                 self.expect_close()?;
                 Ok(Node::Group {
-                    capture: true,
+                    kind: GroupKind::Capture,
                     alt: vec![alt],
                 })
             }
@@ -822,30 +967,13 @@ impl Parser {
                 }
                 Ok(Node::Empty)
             }
-            's' => cls(self, r"\s"),
-            'S' => cls(self, r"\S"),
-            'd' => cls(self, r"\d"),
-            'D' => cls(self, r"\D"),
-            'w' => cls(self, "@WORD@"),
-            'W' => cls(self, "@NWORD@"),
-            'k' => cls(self, "@WORD@"),
-            'K' => cls(self, "@NWORD@"),
-            'h' => cls(self, "[A-Za-z_]"),
-            'H' => cls(self, "[^A-Za-z_]"),
-            'a' => cls(self, "[A-Za-z]"),
-            'A' => cls(self, "[^A-Za-z]"),
-            'l' => cls(self, "[a-z]"),
-            'L' => cls(self, "[^a-z]"),
-            'u' => cls(self, "[A-Z]"),
-            'U' => cls(self, "[^A-Z]"),
-            'x' => cls(self, "[0-9A-Fa-f]"),
-            'X' => cls(self, "[^0-9A-Fa-f]"),
-            'o' => cls(self, "[0-7]"),
-            'O' => cls(self, "[^0-7]"),
-            'f' => cls(self, r"[\w.,+\-/#~$]"),
-            'F' => cls(self, r"[^\w.,+\-/#~$]"),
-            'p' => cls(self, "[^\\x00-\\x1F]"),
-            'P' => cls(self, "[\\x00-\\x1F]"),
+            _ if BUILTIN_CLASSES.contains(e) => {
+                self.eat(2);
+                Ok(Node::Builtin {
+                    kind: e,
+                    newline: false,
+                })
+            }
             't' => {
                 self.eat(2);
                 Ok(Node::Raw(r"\t".to_string()))
@@ -896,12 +1024,10 @@ impl Parser {
         self.eat(1);
         Ok(match c {
             '.' => Node::Raw("(?s:.)".to_string()),
-            's' => Node::Raw(r"\s".to_string()),
-            'S' => Node::Raw(r"\S".to_string()),
-            'd' => Node::Raw(r"[\d\n]".to_string()),
-            'D' => Node::Raw(r"[\D\n]".to_string()),
-            'w' | 'k' => Node::Raw("(?:@WORD@|\n)".to_string()),
-            'W' | 'K' => Node::Raw("(?:@NWORD@)".to_string()),
+            _ if BUILTIN_CLASSES.contains(c) => Node::Builtin {
+                kind: c,
+                newline: true,
+            },
             '[' => {
                 // `\_x` where x is a bracket: include newline.
                 self.i -= 1; // put back the '['
@@ -933,7 +1059,7 @@ impl Parser {
                 let alt = self.parse_alt()?;
                 self.expect_close()?;
                 Ok(Node::Group {
-                    capture: false,
+                    kind: GroupKind::NonCapture,
                     alt: vec![alt],
                 })
             }
@@ -1169,11 +1295,6 @@ fn mk_concat(v: Vec<Node>) -> Node {
     }
 }
 
-fn cls(p: &mut Parser, frag: &str) -> Result<Node> {
-    p.eat(2);
-    Ok(Node::Raw(frag.to_string()))
-}
-
 /// Escape a string for use as a literal in a fancy-regex pattern.
 fn lit(s: &str) -> String {
     fancy_regex::escape(s).into_owned()
@@ -1195,7 +1316,7 @@ fn push_escaped_char(out: &mut String, c: char) {
 // ---------------------------------------------------------------------------
 
 struct EmitCtx<'a> {
-    opts: &'a Opts,
+    opts: &'a BufferOpts,
     group: u32,
     max_keep_group: u32,
     top: bool,
@@ -1218,7 +1339,7 @@ fn min_size(n: &Node) -> usize {
         | Node::MatchEnd
         | Node::Lookahead { .. }
         | Node::Lookbehind { .. } => 0,
-        Node::Raw(_) | Node::Class(_) | Node::Backref(_) => 1,
+        Node::Raw(_) | Node::Class(_) | Node::Builtin { .. } | Node::Backref(_) => 1,
         Node::Group { alt, .. } => alt.iter().map(min_size).min().unwrap_or(0),
         Node::Optional { .. } => 0,
         Node::Quantified { atom, q, .. } => match q {
@@ -1232,12 +1353,16 @@ fn min_size(n: &Node) -> usize {
     }
 }
 
-/// Bound the starts that can cover a given cursor byte. Count up to four
-/// bytes per Unicode scalar, including case-folded matches. Raw fragments
-/// are single atoms or escaped literals, so their source length safely
-/// overestimates the number of scalars. Unknown or overflowing bounds
-/// simply leave the entire line eligible.
-fn max_bytes(n: &Node) -> Option<usize> {
+fn sequence_bytes(nodes: &[Node], ic: bool) -> Option<usize> {
+    nodes
+        .iter()
+        .try_fold(0usize, |sum, a| sum.checked_add(max_bytes(a, ic)?))
+}
+
+/// Use the exact width of literals unless Unicode case folding can change
+/// their size. Otherwise overestimate by up to four bytes per scalar.
+/// Unknown or overflowing bounds leave the entire line eligible.
+fn max_bytes(n: &Node, ic: bool) -> Option<usize> {
     match n {
         Node::Empty
         | Node::AnchorStart
@@ -1248,17 +1373,23 @@ fn max_bytes(n: &Node) -> Option<usize> {
         | Node::MatchEnd
         | Node::Lookahead { .. }
         | Node::Lookbehind { .. } => Some(0),
-        Node::Raw(s) => s.len().checked_mul(4),
-        Node::Class(_) => Some(4),
+        Node::Raw(s) => match raw_literal(s) {
+            Some(c) if !ic || c.is_ascii_punctuation() => Some(c.len_utf8()),
+            Some(_) => Some(4),
+            None => s.len().checked_mul(4),
+        },
+        Node::Class(_) | Node::Builtin { .. } => Some(4),
         Node::Backref(_) => None,
-        Node::Concat(v) | Node::Group { alt: v, .. } | Node::Optional { alt: v } => v
+        Node::Concat(v) | Node::Group { alt: v, .. } | Node::Optional { alt: v } => {
+            sequence_bytes(v, ic)
+        }
+        Node::Alt(v) => v
             .iter()
-            .try_fold(0usize, |sum, a| sum.checked_add(max_bytes(a)?)),
-        Node::Alt(v) => v.iter().try_fold(0, |max, a| Some(max.max(max_bytes(a)?))),
-        Node::Conj(v) => max_bytes(v.last()?),
+            .try_fold(0, |max, a| Some(max.max(max_bytes(a, ic)?))),
+        Node::Conj(v) => max_bytes(v.last()?, ic),
         Node::Quantified { atom, q, .. } => match q {
-            Quant::Quest => max_bytes(atom),
-            Quant::Range(_, Some(limit)) => max_bytes(atom)?.checked_mul(*limit as usize),
+            Quant::Quest => max_bytes(atom, ic),
+            Quant::Range(_, Some(limit)) => max_bytes(atom, ic)?.checked_mul(*limit as usize),
             _ => None,
         },
     }
@@ -1278,6 +1409,7 @@ fn fixed_size(n: &Node) -> bool {
         | Node::MatchEnd
         | Node::Raw(_)
         | Node::Class(_)
+        | Node::Builtin { .. }
         | Node::Lookahead { .. }
         | Node::Lookbehind { .. } => true,
         Node::Backref(_) => false,
@@ -1295,7 +1427,9 @@ fn fixed_size(n: &Node) -> bool {
 
 fn contains_capture(n: &Node) -> bool {
     match n {
-        Node::Group { capture, alt } => *capture || alt.iter().any(contains_capture),
+        Node::Group { kind, alt } => {
+            *kind == GroupKind::Capture || alt.iter().any(contains_capture)
+        }
         Node::Optional { alt } | Node::Alt(alt) | Node::Conj(alt) => {
             alt.iter().any(contains_capture)
         }
@@ -1342,27 +1476,32 @@ fn emit_seq_opt(a: &Node, out: &mut String, ec: &mut EmitCtx) -> Result<()> {
 fn emit(n: &Node, out: &mut String, ec: &mut EmitCtx) -> Result<()> {
     match n {
         Node::Empty => {}
-        Node::Raw(s) => {
-            let s = s
-                .replace("@NWORD@", &neg_word(ec.opts))
-                .replace("@WORD@", &ec.opts.word);
-            out.push_str(&s);
-        }
-        Node::Class(s) => {
-            let s = s
-                .replace("@NWORD@", &neg_word_inner(ec.opts))
-                .replace("@WORD@", &word_inner(ec.opts));
-            out.push_str(&s);
-        }
-        Node::Group { capture, alt } => {
-            ec.group += 1;
-            let g = ec.group;
-            let keep = *capture && (ec.opts.captures || g <= ec.max_keep_group);
-            if keep {
-                out.push('(');
-            } else {
+        Node::Raw(s) | Node::Class(s) => out.push_str(s),
+        Node::Builtin { kind, newline } => {
+            if ec.insensitive {
+                out.push_str("(?-i:");
+            } else if *newline {
                 out.push_str("(?:");
             }
+            emit_class(*kind, ec.opts, out);
+            if *newline {
+                out.push_str(r"|\n");
+            }
+            if *newline || ec.insensitive {
+                out.push(')');
+            }
+        }
+        Node::Group { kind, alt } => {
+            // Non-capturing and atomic groups do not consume a backreference
+            // number. Keep the scan regex permissive until classification.
+            if *kind == GroupKind::Capture {
+                ec.group += 1;
+            }
+            out.push_str(match kind {
+                GroupKind::Capture if ec.group <= ec.max_keep_group => "(",
+                GroupKind::Atomic if !ec.opts.scan => "(?>",
+                _ => "(?:",
+            });
             let was_top = std::mem::replace(&mut ec.top, false);
             for a in alt {
                 emit(a, out, ec)?;
@@ -1393,7 +1532,11 @@ fn emit(n: &Node, out: &mut String, ec: &mut EmitCtx) -> Result<()> {
         Node::Quantified { atom, q, greedy } => {
             let needs_group = !matches!(
                 atom.as_ref(),
-                Node::Raw(_) | Node::Class(_) | Node::Group { .. } | Node::Optional { .. }
+                Node::Raw(_)
+                    | Node::Class(_)
+                    | Node::Builtin { .. }
+                    | Node::Group { .. }
+                    | Node::Optional { .. }
             );
             if needs_group {
                 out.push_str("(?:");
@@ -1452,6 +1595,7 @@ fn emit(n: &Node, out: &mut String, ec: &mut EmitCtx) -> Result<()> {
                 ec.prefix_checks.push(PrefixCheck {
                     pattern: check,
                     neg: *neg,
+                    shifts_start: false,
                 });
             } else {
                 return Err(TranslateError(
@@ -1462,19 +1606,20 @@ fn emit(n: &Node, out: &mut String, ec: &mut EmitCtx) -> Result<()> {
         }
         Node::Backref(b) => {
             if ec.opts.scan {
-                return Err(TranslateError(
-                    "backref not supported in scan mode".to_string(),
-                ));
+                // Numbering is local to each word, so joining two exact
+                // patterns would make the second word refer to the first.
+                // Only scan for possible starts. The single-word classifier
+                // checks the captured text and its true length.
+                out.push_str("(?s:.*?)");
+            } else {
+                out.push_str(&format!("\\{b}"));
             }
-            out.push_str(&format!("\\{b}"));
         }
         Node::Concat(v) => {
             if ec.top {
                 emit_top_concat(v, out, ec)?;
             } else {
-                for x in v {
-                    emit(x, out, ec)?;
-                }
+                emit_sequence(v, out, ec)?;
             }
         }
         Node::Alt(v) => {
@@ -1511,14 +1656,9 @@ fn emit(n: &Node, out: &mut String, ec: &mut EmitCtx) -> Result<()> {
         }
         Node::AnchorStart => out.push('^'),
         Node::AnchorEnd => out.push('$'),
-        Node::WordStart => {
+        Node::WordStart | Node::WordEnd => {
             if !ec.opts.scan {
-                out.push_str(&format!("(?<!{w})(?={w})", w = ec.opts.word));
-            }
-        }
-        Node::WordEnd => {
-            if !ec.opts.scan {
-                out.push_str(&format!("(?<={})(?!{})", ec.opts.word, ec.opts.word));
+                emit_boundary(matches!(n, Node::WordStart), false, ec, out);
             }
         }
         Node::MatchStart | Node::MatchEnd => {
@@ -1527,6 +1667,41 @@ fn emit(n: &Node, out: &mut String, ec: &mut EmitCtx) -> Result<()> {
     }
     if min_size(n) > 0 {
         ec.leading = false;
+    }
+    Ok(())
+}
+
+/// A word boundary next to an ASCII keyword only needs the ordinary
+/// word class. This includes groups such as the alternatives in Lua.
+fn ascii_word_atom(node: &Node) -> bool {
+    match node {
+        Node::Raw(s) => raw_literal(s).is_some_and(|c| c.is_ascii()),
+        Node::Builtin { kind, .. } => "sdwhaluxo".contains(*kind),
+        Node::Group { alt, .. } | Node::Optional { alt } | Node::Alt(alt) | Node::Concat(alt) => {
+            alt.iter().all(ascii_word_atom)
+        }
+        Node::Quantified { atom, .. } => ascii_word_atom(atom),
+        _ => false,
+    }
+}
+
+fn emit_sequence(nodes: &[Node], out: &mut String, ec: &mut EmitCtx) -> Result<()> {
+    for (i, node) in nodes.iter().enumerate() {
+        if matches!(node, Node::WordStart | Node::WordEnd) {
+            if ec.opts.scan {
+                continue;
+            }
+            let start = matches!(node, Node::WordStart);
+            let inner = if start {
+                nodes.get(i + 1)
+            } else {
+                i.checked_sub(1).map(|j| &nodes[j])
+            };
+            let simple = inner.is_some_and(|n| min_size(n) > 0 && ascii_word_atom(n));
+            emit_boundary(start, simple, ec, out);
+        } else {
+            emit(node, out, ec)?;
+        }
     }
     Ok(())
 }
@@ -1547,9 +1722,7 @@ fn emit_standalone(nodes: &[Node], ec: &EmitCtx) -> Result<String> {
         insensitive: ec.insensitive,
         prefix_checks: Vec::new(),
     };
-    for n in nodes {
-        emit(n, &mut out, &mut sub)?;
-    }
+    emit_sequence(nodes, &mut out, &mut sub)?;
     if !sub.prefix_checks.is_empty() {
         return Err(TranslateError(
             "nested variable-width lookbehind".to_string(),
@@ -1560,7 +1733,7 @@ fn emit_standalone(nodes: &[Node], ec: &EmitCtx) -> Result<String> {
 
 /// Top-level concat: apply `\zs`/`\ze` semantics by moving the excluded
 /// parts into lookbehind/lookahead assertions.
-fn emit_top_concat(v: &[Node], out: &mut String, ec: &mut EmitCtx) -> Result<()> {
+fn extent_parts(v: &[Node]) -> (&[Node], &[Node], &[Node]) {
     // Last \zs wins for the match start; first \ze (after that) for the end.
     let zs = v.iter().rposition(|n| matches!(n, Node::MatchStart));
     let (pre, rest) = match zs {
@@ -1573,21 +1746,29 @@ fn emit_top_concat(v: &[Node], out: &mut String, ec: &mut EmitCtx) -> Result<()>
         None => (rest, &rest[..0]),
     };
 
+    (pre, mid, post)
+}
+
+fn emit_top_concat(v: &[Node], out: &mut String, ec: &mut EmitCtx) -> Result<()> {
+    let (pre, mid, post) = extent_parts(v);
     ec.top = false;
+    if ec.opts.scan {
+        // Like lookbehind and lookahead, the surrounding assertions can
+        // only reject starts. Keep the same match extent for the DFA.
+        emit_sequence(mid, out, ec)?;
+        ec.top = true;
+        return Ok(());
+    }
     if !pre.is_empty() {
         if pre.iter().all(|x| min_size(x) == 0 && fixed_size(x)) {
             // Zero-width prefix (`^`, `\<`, lookarounds): keep inline; it
             // asserts at the match start.
-            for x in pre {
-                emit(x, out, ec)?;
-            }
+            emit_sequence(pre, out, ec)?;
             ec.leading = true;
         } else if pre.iter().all(fixed_size) {
             out.push_str("(?<=");
             let was_leading = std::mem::replace(&mut ec.leading, false);
-            for x in pre {
-                emit(x, out, ec)?;
-            }
+            emit_sequence(pre, out, ec)?;
             ec.leading = was_leading;
             out.push(')');
         } else if pre.iter().any(contains_capture) {
@@ -1599,20 +1780,17 @@ fn emit_top_concat(v: &[Node], out: &mut String, ec: &mut EmitCtx) -> Result<()>
             ec.prefix_checks.push(PrefixCheck {
                 pattern: check,
                 neg: false,
+                shifts_start: true,
             });
         }
     }
     // The matched extent starts here.
     ec.leading = true;
-    for x in mid {
-        emit(x, out, ec)?;
-    }
+    emit_sequence(mid, out, ec)?;
     if !post.is_empty() {
         out.push_str("(?=");
         let was_leading = std::mem::replace(&mut ec.leading, false);
-        for x in post {
-            emit(x, out, ec)?;
-        }
+        emit_sequence(post, out, ec)?;
         ec.leading = was_leading;
         out.push(')');
     }
@@ -1620,32 +1798,164 @@ fn emit_top_concat(v: &[Node], out: &mut String, ec: &mut EmitCtx) -> Result<()>
     Ok(())
 }
 
-fn word_inner(opts: &Opts) -> String {
-    // For embedding inside a bracket expression.
-    let w = &opts.word;
+// Above Latin-1 word boundaries follow charclass(), independent of
+// 'iskeyword'. These ranges were obtained by grouping consecutive code
+// points for which Neovim 0.14's charclass(nr2char(n)) returns 2.
+const WORD_UNICODE: &str = concat!(
+    r"\u0100-\u037D\u037F-\u0386\u0388-\u0559\u0560-\u0588\u058A-\u05BD\u05BF",
+    r"\u05C1-\u05C2\u05C4-\u05F2\u05F5-\u060B\u060D-\u061A\u061C-\u061E",
+    r"\u0620-\u0669\u066E-\u06D3\u06D5-\u06FF\u070E-\u0963\u0966-\u096F",
+    r"\u0971-\u0DF3\u0DF5-\u0E4E\u0E50-\u0E59\u0E5C-\u0F03\u0F13-\u0F39",
+    r"\u0F3E-\u0F84\u0F86-\u1049\u1050-\u10FA\u10FC-\u1360\u1369-\u166C",
+    r"\u166F-\u167F\u1681-\u169A\u169D-\u16EA\u16EE-\u1734\u1737-\u17D3",
+    r"\u17DD-\u17FF\u180B-\u1FFF\u2999-\u29D7\u29DC-\u29FB",
+    r"\u29FE-\u2B04\u2B08-\u2B1A\u2B1D-\u2B4F\u2B51-\u2B54\u2B56-\u2DFF",
+    r"\u2E80-\u2FFF\u3021-\u302F\u3031-\u303C\u303E-\u303F\u3100-\u3296\u3298",
+    r"\u329A-\u32FF\uA000-\uABFF\uD7A4-\uF8FF\uFB00-\uFD3D\uFD40-\uFE2F",
+    r"\uFE6C-\uFEFF\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A\uFF66-\x{1CFFF}",
+    r"\x{1D250}-\x{1D3FF}\x{1D800}-\x{1EFFF}\x{1FA00}-\x{1FA6F}\x{1FA7D}-\x{1FA7F}",
+    r"\x{1FAC7}\x{1FAC9}-\x{1FACB}\x{1FADE}\x{1FAEC}-\x{1FAEE}\x{1FAFB}-\x{1FFFF}",
+    r"\x{2A6E0}-\x{2A6FF}\x{2B820}-\x{2F7FF}\x{2FA20}-\x{10FFFF}",
+);
+
+// Each group forms a separate word class (superscript, subscript,
+// braille, hiragana, katakana, ideographs, hangul and emoji).
+const OTHER_WORD_CLASSES: &[&str] = &[
+    r"\u2070-\u207F",
+    r"\u2080-\u2094",
+    r"\u2800-\u28FF",
+    r"\u3040-\u309F",
+    r"\u30A0-\u30FF",
+    r"\u3300-\u9FFF\uF900-\uFAFF\x{20000}-\x{2A6DF}\x{2A700}-\x{2B81F}\x{2F800}-\x{2FA1F}",
+    r"\uAC00-\uD7A3",
+    // charclass() excludes emoji modifiers and includes code points
+    // missing from the Unicode tables in the locked regex-syntax crate.
+    concat!(
+        r"[\p{Emoji}&&[^\x00-\xFF\x{1F3FB}-\x{1F3FF}]]",
+        r"\x{1F6D8}\x{1F6D9}\x{1FA8A}-\x{1FA8E}\x{1FAC8}\x{1FACC}\x{1FACD}",
+        r"\x{1FADD}\x{1FAEA}\x{1FAEB}\x{1FAEF}\x{1FAF9}\x{1FAFA}",
+    ),
+];
+
+/// In 0.11 the whole U+2070..U+209F block was punctuation. Later
+/// versions distinguish superscripts, subscripts and ordinary letters.
+fn unicode_classes() -> (&'static str, &'static [&'static str]) {
+    if crate::nvimrs::is_nvim_011() {
+        ("", &OTHER_WORD_CLASSES[2..])
+    } else {
+        (r"\u2095-\u209F", OTHER_WORD_CLASSES)
+    }
+}
+
+fn emit_boundary(start: bool, simple: bool, ec: &EmitCtx, out: &mut String) {
+    let w = &ec.opts.word.keyword;
+    let boundary = |out: &mut String, inside: &str, outside: &str| {
+        if start {
+            out.push_str(&format!("(?<!{outside})(?={inside})"));
+        } else {
+            out.push_str(&format!("(?<={inside})(?!{outside})"));
+        }
+    };
     if w == r"\w" {
-        r"\w".to_string()
-    } else if w.starts_with('[') && w.ends_with(']') {
-        w[1..w.len() - 1].to_string()
-    } else {
-        w.clone()
+        boundary(out, w, w);
+        return;
     }
+    out.push_str(if ec.insensitive { "(?-i:" } else { "(?:" });
+    let latin = format!(r"[{w}&&[^ \t\xA0]]");
+    let (extra, classes) = unicode_classes();
+    let ordinary = format!("[{latin}{WORD_UNICODE}{extra}]");
+    if simple {
+        // An ASCII letter may fold to a non-ASCII letter under ignorecase.
+        boundary(
+            out,
+            if ec.insensitive { &ordinary } else { &latin },
+            &ordinary,
+        );
+    } else {
+        boundary(out, &ordinary, &ordinary);
+        for class in classes {
+            let class = format!("[{class}]");
+            out.push('|');
+            boundary(out, &class, &class);
+        }
+    }
+    out.push(')');
 }
 
-fn neg_word(opts: &Opts) -> String {
-    if opts.word == r"\w" {
-        r"\W".to_string()
-    } else {
-        format!("[^{}]", word_inner(opts))
-    }
-}
-
-fn neg_word_inner(opts: &Opts) -> String {
-    if opts.word == r"\w" {
-        r"\W".to_string()
-    } else {
-        format!("^{}", word_inner(opts))
-    }
+/// Vim's word, digit and space escapes are ASCII. The uppercase forms
+/// of \k, \i, \f and \p exclude ASCII digits instead of negating the class.
+fn emit_class(kind: char, opts: &BufferOpts, out: &mut String) {
+    out.push_str(match kind {
+        's' => r"[ \t]",
+        'S' => r"[^ \t]",
+        'd' => "[0-9]",
+        'D' => "[^0-9]",
+        'w' => "[0-9A-Za-z_]",
+        'W' => "[^0-9A-Za-z_]",
+        'h' => "[A-Za-z_]",
+        'H' => "[^A-Za-z_]",
+        'a' => "[A-Za-z]",
+        'A' => "[^A-Za-z]",
+        'l' => "[a-z]",
+        'L' => "[^a-z]",
+        'u' => "[A-Z]",
+        'U' => "[^A-Z]",
+        'x' => "[0-9A-Fa-f]",
+        'X' => "[^0-9A-Fa-f]",
+        'o' => "[0-7]",
+        'O' => "[^0-7]",
+        'i' | 'I' | 'f' | 'F' | 'p' | 'P' | 'k' | 'K' => {
+            let classes = &opts.word;
+            out.push('[');
+            match kind.to_ascii_lowercase() {
+                'i' => out.push_str(
+                    classes
+                        .identifier
+                        .as_deref()
+                        .unwrap_or(r"[A-Za-z_0-9\xB5\xC0-\xFF]"),
+                ),
+                'f' => {
+                    out.push_str(
+                        classes
+                            .filename
+                            .as_deref()
+                            .unwrap_or(r"[a-zA-Z0-9/._+,#$%~=\xA0-\xFF-]"),
+                    );
+                    out.push_str(r"\u0100-\x{10FFFF}");
+                }
+                'p' => {
+                    out.push_str(
+                        classes
+                            .printable
+                            .as_deref()
+                            .unwrap_or(r"[\x20-\x7E\xA0-\xFF]"),
+                    );
+                    // Neovim's utf_printable() excludes format controls and
+                    // the last two code points of the basic multilingual plane.
+                    out.push_str(concat!(
+                        r"[^\x00-\xFF\u070F\u180B-\u180E\u200B-\u200F\u202A-\u202E",
+                        r"\u2060-\u206F\uFEFF\uFFF9-\uFFFB\uFFFE\uFFFF]",
+                    ));
+                }
+                'k' => {
+                    out.push_str(&classes.keyword);
+                    out.push_str(WORD_UNICODE);
+                    let (extra, other) = unicode_classes();
+                    out.push_str(extra);
+                    for class in other {
+                        out.push_str(class);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            if kind.is_ascii_uppercase() {
+                out.push_str("&&[^0-9]");
+            }
+            out.push(']');
+            return;
+        }
+        _ => unreachable!(),
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1727,30 +2037,31 @@ fn not_bslash_at(b: &[u8], pos: usize) -> bool {
     n % 2 == 0
 }
 
-/// Split `s` on occurrences of `delim` not preceded by a backslash
-/// (vim's `g:matchup#re#not_bslash` splitting).
+/// Split match_words on unescaped separators. A comma inside a valid
+/// counted repetition belongs to the regex, including the lazy form.
 pub fn split_not_bslash(s: &str, delim: char) -> Vec<String> {
-    let b: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < b.len() {
-        if b[i] == delim {
-            let mut n = 0;
-            let mut j = i;
-            while j > 0 && b[j - 1] == '\\' {
-                n += 1;
-                j -= 1;
-            }
-            if n % 2 == 0 {
-                out.push(b[start..i].iter().collect());
-                start = i + 1;
-            }
+    let mut start = 0;
+    for (i, _) in s.match_indices(delim) {
+        if !not_bslash_at(s.as_bytes(), i) || (delim == ',' && count_separator(s, i)) {
+            continue;
         }
-        i += 1;
+        out.push(s[start..i].to_owned());
+        start = i + delim.len_utf8();
     }
-    out.push(b[start..].iter().collect());
+    out.push(s[start..].to_owned());
     out
+}
+
+fn count_separator(s: &str, i: usize) -> bool {
+    let digit = |c: char| c.is_ascii_digit();
+    let left = s[..i].trim_end_matches(digit);
+    let Some(before) = left.strip_suffix('-').unwrap_or(left).strip_suffix(r"\{") else {
+        return false;
+    };
+    let right = s[i + 1..].trim_start_matches(digit);
+    not_bslash_at(s.as_bytes(), before.len())
+        && (right.starts_with('}') || right.starts_with(r"\}"))
 }
 
 /// Replace `\1`-`\9` backrefs in a vim regex using captured group texts.
@@ -1823,6 +2134,9 @@ mod tests {
 
     #[test]
     fn match_width_bounds_cover_anchors_and_unicode() {
+        assert_eq!(tt(r"\<if\>").max_bytes, Some(2));
+        assert_eq!(tt(r".*\zs界\ze.*").max_bytes, Some(3));
+        assert_eq!(tt(r"\[x\]").max_bytes, Some(3));
         for (pattern, text) in [
             (r"^\%(wh\%[ile]\|for\)$", "while"),
             (r"\<\ck\>", "K"),
@@ -1842,6 +2156,41 @@ mod tests {
     }
 
     #[test]
+    fn prefix_hints_only_constrain_mandatory_assertions() {
+        use StartHint::*;
+        for (pat, hint) in [
+            (r"^.*", LineStart),
+            (r"^\s*\zs\S\+", InIndent),
+            (r"\%(^\s*\)\@<=\S\+", InIndent),
+            (r"<\@<=\a\+", AfterByte(b'<')),
+            (r"=<<\s\+\zs\S\+", Requires("=<<".into())),
+            (r"\%(abc\s*\)\@<!\S\+", Any),
+            (r"\%(abc\|def\)\@<=\S\+", Any),
+            (r"\cabc\s\+\zs\S\+", Any),
+            (r"<\=\zs\a\+", Any),
+        ] {
+            assert_eq!(tt(pat).start, hint, "{pat}");
+        }
+    }
+
+    #[test]
+    fn scan_patterns_cover_the_visible_match_between_markers() {
+        let opts = Opts {
+            scan: true,
+            ..Opts::default()
+        };
+        for (pat, text, expected) in [
+            (r"<\zs\w\+\ze>", "<foo>", "foo"),
+            (r"^\s*\zs界\ze!", "  界!", "界"),
+            (r"abc\ze.*", "abc tail", "abc"),
+        ] {
+            let scan = translate(pat, &opts).unwrap();
+            let re = regex::Regex::new(&scan.pattern).unwrap();
+            assert_eq!(re.find(text).unwrap().as_str(), expected, "{pat}");
+        }
+    }
+
+    #[test]
     fn groups_and_alts() {
         assert_eq!(t(r"\%(foo\|bar\)"), "(?:foo|bar)");
         assert_eq!(t(r"\(foo\)"), "(foo)");
@@ -1854,7 +2203,7 @@ mod tests {
         assert_eq!(t(r"a\="), "a?");
         assert_eq!(t(r"a\*"), r"a\*");
         assert_eq!(t(r"a*"), "a*");
-        assert_eq!(t(r"\s\+"), r"\s+");
+        assert_eq!(t(r"\s\+"), r"[ \t]+");
         assert_eq!(t(r"x\{2,3}"), "x{2,3}");
         assert_eq!(t(r"x\{-}"), "x*?");
     }
@@ -1875,11 +2224,12 @@ mod tests {
         assert_eq!(
             tr.prefix_checks,
             vec![PrefixCheck {
-                pattern: r"(?:(?:^|\|)\s*)".to_string(),
-                neg: false
+                pattern: r"(?:(?:^|\|)[ \t]*)".to_string(),
+                neg: false,
+                shifts_start: false,
             }]
         );
-        assert_eq!(t(r"\%(END\>\)\@!\S"), r"(?!(?:END(?<=\w)(?!\w)))\S");
+        assert_eq!(t(r"\%(END\>\)\@!\S"), r"(?!(?:END(?<=\w)(?!\w)))[^ \t]");
         // Fixed-width lookbehind stays native.
         assert_eq!(t(r"\%(foo\)\@<=bar"), "(?<=(?:foo))bar");
     }
@@ -1892,7 +2242,7 @@ mod tests {
 
     #[test]
     fn zs_ze() {
-        assert_eq!(t(r"\<if\>\ze\s"), r"(?<!\w)(?=\w)if(?<=\w)(?!\w)(?=\s)");
+        assert_eq!(t(r"\<if\>\ze\s"), r"(?<!\w)(?=\w)if(?<=\w)(?!\w)(?=[ \t])");
         assert_eq!(t(r"foo\zsbar"), "(?<=foo)bar");
         assert_eq!(t(r"a\zsB\zeC"), "(?<=a)B(?=C)");
         // Variable-width \zs prefix becomes an obligation.
@@ -1902,14 +2252,15 @@ mod tests {
             tr.prefix_checks,
             vec![PrefixCheck {
                 pattern: ".*".to_string(),
-                neg: false
+                neg: false,
+                shifts_start: true,
             }]
         );
     }
 
     #[test]
     fn anchors() {
-        assert_eq!(t(r"^\s*#\s*if\>"), r"^\s*\#\s*if(?<=\w)(?!\w)");
+        assert_eq!(t(r"^\s*#\s*if\>"), r"^[ \t]*\#[ \t]*if(?<=\w)(?!\w)");
         assert_eq!(t(r"foo$"), "foo$");
         assert_eq!(t(r"a$b"), r"a\$b");
     }
@@ -1950,6 +2301,26 @@ mod tests {
         };
         assert_eq!(translate(r"\(foo\)\1", &o).unwrap().pattern, "(foo)\\1");
         assert_eq!(translate(r"\(foo\)", &o).unwrap().pattern, "(?:foo)");
+        let r = translate(r"\%(foo\)\(a\)\1", &o).unwrap();
+        let re = fancy_regex::Regex::new(&r.pattern).unwrap();
+        assert!(re.is_match("fooaa").unwrap());
+        assert!(!re.is_match("fooa").unwrap());
+    }
+
+    #[test]
+    fn atomic_groups_commit_only_in_exact_matches() {
+        let pat = r"\%(a\+\)\@>ab";
+        let exact = fancy_regex::Regex::new(&t(pat)).unwrap();
+        assert!(!exact.is_match("aab").unwrap());
+        let scan = translate(
+            pat,
+            &Opts {
+                scan: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(regex::Regex::new(&scan.pattern).unwrap().is_match("aab"));
     }
 
     #[test]
@@ -1973,6 +2344,15 @@ mod tests {
     fn split_not_bslash_works() {
         assert_eq!(split_not_bslash(r"a:b\:c:d", ':'), vec!["a", r"b\:c", "d"]);
         assert_eq!(split_not_bslash(r"a\\:b", ':'), vec![r"a\\", "b"]);
+        assert_eq!(
+            split_not_bslash(r"\w\{1,3}:X,界\{-,4\}:Y,a\{2,}:Z", ','),
+            [r"\w\{1,3}:X", r"界\{-,4\}:Y", r"a\{2,}:Z"]
+        );
+        assert_eq!(split_not_bslash(r"a\\{1,4}:Z", ','), [r"a\\{1", "4}:Z"]);
+        assert_eq!(t(r"a.\{-1\,4}b"), "a.{1,4}?b");
+        assert_eq!(t(r"a.\{1,4\}b"), "a.{1,4}b");
+        // Oversized user counts must not overflow while parsing.
+        assert!(translate(r"x\{42949672959}", &Opts::default()).is_ok());
     }
 
     #[test]

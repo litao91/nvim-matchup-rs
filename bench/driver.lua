@@ -34,6 +34,7 @@ if engine == 'rs' then
     return m.get_matching_at(cur[1], cur[2] + 1, false)
   end
   api.surrounding = function() return m.get_surrounding_at(1, false) end
+  api.count = function(result) return result and #(result.delims or result) or 0 end
   api.highlight = function() m.highlight(true) end
   api.motion = function() m.motion_unmatched(0, 0) end
   api.times = function() return vim.g.matchup_rs_times end
@@ -48,17 +49,17 @@ else
       call matchup#perf#timeout_start(0)
       let l:d = matchup#delim#get_current('all', 'both_all', {})
       if empty(l:d) | return 0 | endif
-      call matchup#delim#get_matching(l:d, {})
-      return 1
+      return len(matchup#delim#get_matching(l:d, {}))
     endfunction
     function! BenchSurrounding() abort
       call matchup#perf#timeout_start(0)
-      call matchup#delim#get_surrounding('all', 1, {'local': 0})
-      return 1
+      let l:pair = matchup#delim#get_surrounding('all', 1, {'local': 0})
+      return empty(l:pair[0]) ? 0 : len(l:pair)
     endfunction
   ]], false)
-  api.matching = function() return vim.fn.BenchMatching() == 1 end
-  api.surrounding = function() vim.fn.BenchSurrounding() end
+  api.matching = function() return vim.fn.BenchMatching() end
+  api.surrounding = function() return vim.fn.BenchSurrounding() end
+  api.count = function(result) return result end
   api.highlight = function() vim.fn['matchup#matchparen#update']() end
   api.motion = function() vim.fn['matchup#motion#find_unmatched'](0, 0) end
   api.times = function() return vim.g['matchup#perf#times'] end
@@ -82,23 +83,38 @@ end
 
 local results = {}
 
+-- Synthetic outer pairs exceed the search limit. The middle pair is
+-- reachable, and the deep position has no enclosing pair in range.
+local synthetic = { matching_outer = 1, matching_middle = 2, surrounding_deep = 0 }
+
 local function run_op(file, opname, iters, before, fn)
   before(1)
   local warm = fn() -- also primes syntax/regex caches
-  if opname == 'matching_outer' or opname == 'matching_middle' then
-    assert(warm, 'no delimiter at ' .. opname .. ' in ' .. file)
+  local count
+  if synthetic[opname] ~= nil then
+    count = api.count(warm)
+    if file:match('^nested_') then
+      assert(count == synthetic[opname], string.format(
+        '%s %s returned %d delimiters, expected %d', file, opname, count, synthetic[opname]))
+    elseif opname ~= 'surrounding_deep' then
+      assert(count > 0, 'no delimiter at ' .. opname .. ' in ' .. file)
+    end
   end
   local ts = {}
   for i = 1, iters do
     before(i)
     local t0 = vim.uv.hrtime()
-    fn()
+    local result = fn()
     ts[#ts + 1] = (vim.uv.hrtime() - t0) / 1e6
+    if count ~= nil then
+      assert(api.count(result) == count, 'inconsistent ' .. opname .. ' in ' .. file)
+    end
   end
   local s = stats(ts)
   s.file = file
   s.op = opname
   s.iters = iters
+  s.delimiters = count
   results[#results + 1] = s
   print(string.format('  %-16s median %9.3f ms  p95 %9.3f ms',
     opname, s.median, s.p95))

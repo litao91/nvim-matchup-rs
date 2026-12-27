@@ -187,6 +187,281 @@ const CLASSIC: &[Case] = &[
         }
         Ok(())
     }),
+    (
+        "Vim character classes respect iskeyword, case and Unicode",
+        |n| {
+            n.setup(false, false)?;
+            let chars = [
+                "a",
+                "A",
+                "x",
+                "2",
+                "_",
+                ",",
+                "-",
+                " ",
+                "\t",
+                "ß",
+                "δ",
+                "界",
+                "１",
+                "K",
+                "—",
+                "😊",
+                "\u{1F3FB}",
+                "\u{1FA8A}",
+                "\u{2070}",
+                "\u{2081}",
+                "\u{2095}",
+            ];
+            let lines = chars.map(|c| format!("{c}if"));
+            n.buffer(&lines, "")?;
+            n.bo.set("matchpairs", "")?;
+            for isk in ["@,48-57,_,192-255", "a-z,^x,x,,,48-57", "@,32,9", ""] {
+                n.bo.set("iskeyword", isk)?;
+                for pat in [
+                    r"\w",
+                    r"\W",
+                    r"\k",
+                    r"\K",
+                    r"\d",
+                    r"\D",
+                    r"\s",
+                    r"\S",
+                    r"\c\k",
+                    r"\c\u",
+                    r"\c\l",
+                    r"\c\w",
+                    r"\<if\>",
+                    r"\c\<if\>",
+                ] {
+                    n.b.set("match_words", format!("{pat}:END"))?;
+                    for (i, line) in lines.iter().enumerate() {
+                        let pos = if pat.contains("if") {
+                            chars[i].len()
+                        } else {
+                            0
+                        };
+                        let expected = n.func::<i64>("match", (line.as_str(), pat))? == pos as i64;
+                        let found = n.get("current", "open", i + 1, pos + 1, 0)?.is_some();
+                        if found != expected {
+                            return Err(Error::runtime(format!(
+                                "{pat:?} on {line:?} with isk={isk:?} returned {found}, expected {expected}"
+                            )));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    ),
+    (
+        "filename, identifier and printable classes track changes to editor options",
+        |n| {
+            n.setup(false, false)?;
+            let chars = [
+                "A", "z", "5", "_", "-", ",", " ", "\t", "#", "é", "\u{a0}", "界", "😊",
+                "\u{200b}", "\u{feff}",
+            ];
+            n.buffer(&chars, "")?;
+            n.bo.set("matchpairs", "")?;
+            let o = n.vim.get::<Table>("o")?;
+            for (name, patterns) in [
+                ("isfname", [r"\f", r"\F", r"\c\_f"]),
+                ("isident", [r"\i", r"\I", r"\c\_i"]),
+                ("isprint", [r"\p", r"\P", r"\c\_p"]),
+            ] {
+                let saved = o.get::<String>(name)?;
+                let fixed = name == "isprint" && n.func::<i64>("has", "nvim-0.13")? != 0;
+                let run = || -> Result<()> {
+                    for pat in patterns {
+                        n.b.set("match_words", format!("{pat}:END"))?;
+                        for setting in [saved.as_str(), "a-z, 48-57, _,9,^160-255", ""] {
+                            if fixed {
+                                if setting != saved {
+                                    continue;
+                                }
+                            } else {
+                                o.set(name, setting)?;
+                            }
+                            for (i, text) in chars.iter().enumerate() {
+                                let expected = n.func::<i64>("match", (*text, pat))? == 0;
+                                let found = n.get("current", "open", i + 1, 1, 0)?.is_some();
+                                if found != expected {
+                                    return Err(Error::runtime(format!(
+                                        "{pat:?} on {text:?} with {name}={setting:?} returned {found}, expected {expected}"
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                let result = run();
+                if !fixed {
+                    o.set(name, saved)?;
+                }
+                result?;
+            }
+            n.b.set("match_words", r"\k:END")?;
+            n.bo.set("iskeyword", "@")?;
+            for lisp in [false, true, false] {
+                n.bo.set("lisp", lisp)?;
+                check!(n.get("current", "open", 5, 1, 0)?.is_some(), lisp);
+            }
+            Ok(())
+        },
+    ),
+    (
+        "a shorter rule cannot hide a covering delimiter at the same start",
+        |n| {
+            n.buffer(&["abcd stop", "<alpha> </alpha>", "界x終"], "")?;
+            n.b.set(
+                "match_words",
+                r"a:stop,abcd:stop,<:>,<\(\a\+\)>:</\1>,界:止,界x:終",
+            )?;
+            // At the first byte the first rule still has priority.
+            check!(n.current(1, 1)?.get::<String>("match")?, "a");
+            for c in 2..=4 {
+                n.matching(1, c, &[("abcd", 1, 1), ("stop", 1, 6)])?;
+            }
+            n.matching(2, 3, &[("<alpha>", 2, 1), ("</alpha>", 2, 9)])?;
+            n.matching(3, 4, &[("界x", 3, 1), ("終", 3, 5)])
+        },
+    ),
+    ("highlight prefixes retain the full cursor hit area", |n| {
+        n.buffer(&["opening middle closed"], "")?;
+        n.b.set(
+            "match_words",
+            r"open\g{hlend}ing:mid\g{hlend}dle:close\g{hlend}d",
+        )?;
+        for col in [7, 14, 21] {
+            n.matching(
+                1,
+                col,
+                &[("opening", 1, 1), ("middle", 1, 9), ("closed", 1, 16)],
+            )?;
+            let result: Table = n.m.call_function("get_matching_at", (1, col, true))?;
+            let delims: [Table; 3] = result.get("delims")?;
+            for (d, prefix) in delims.iter().zip(["open", "mid", "close"]) {
+                check!(d.get::<String>(1)?, prefix);
+            }
+        }
+        let gap: Option<Table> = n.m.call_function("get_matching_at", (1, 8, true))?;
+        check!(gap.is_none());
+        Ok(())
+    }),
+    ("failed adjacent openers do not hide outer pairs", |n| {
+        for text in ["{(x}", "{((x}", "{(界}", "{()x}", "{(x(y)}"] {
+            n.buffer(&[text], "")?;
+            n.at(1, text.find(['x', '界']).unwrap() + 1)?;
+            for skip in ["", "0"] {
+                n.b.set("match_skip", skip)?;
+                let [a, b]: [Table; 2] = n.m.call_function("get_surrounding_at", (1, false))?;
+                check!(a.get::<usize>("cnum")?, 1);
+                check!(b.get::<usize>("cnum")?, text.len());
+                check!(n.surrounding(2, false)?, None);
+            }
+        }
+        Ok(())
+    }),
+    (
+        "counted patterns keep their commas and neighboring delimiter sets",
+        |n| {
+            n.buffer(&["abcab end", "X Y"], "")?;
+            for pat in [r"a.\{-1,4}b", r"a.\{-1\,4}b", r"a.\{-1,4\}b"] {
+                n.b.set("match_words", format!(r"{pat}:end,X:Y"))?;
+                n.matching(1, 1, &[("abcab", 1, 1), ("end", 1, 7)])?;
+                n.matching(2, 1, &[("X", 2, 1), ("Y", 2, 3)])?;
+            }
+            Ok(())
+        },
+    ),
+    (
+        "variable prefixes respect greediness across the visible start",
+        |n| {
+            n.buffer(&["abc!abc!abc end", "   x (aa) !!!"], "")?;
+            n.b.set("match_words", r"\S\+\zsabc:end")?;
+            check!(n.get("current", "open", 1, 5, 0)?.is_none());
+            check!(n.require("next", "open", 1, 1, 0)?.get::<usize>("cnum")?, 9);
+            for col in [9, 13] {
+                n.matching(1, col, &[("abc", 1, 9), ("end", 1, 13)])?;
+            }
+            n.b.set("match_words", r"^\s*\zs.\{-}\ze!:end")?;
+            check!(n.get("current", "open", 2, 3, 0)?.is_none());
+            let d = n.require("current", "open", 2, 4, 0)?;
+            check!(d.get::<String>("match")?, "x (aa) ");
+            check!(d.get::<usize>("cnum")?, 4);
+            Ok(())
+        },
+    ),
+    ("distant starts keep their anchors and lookarounds", |n| {
+        let token = "界x".repeat(30);
+        n.buffer(&[""], "")?;
+        for (prefix, pat, valid) in [
+            ("", r"^界.\+", true),
+            ("   ", r"\%(^\s*\)\@<=界.\+", true),
+            (" x ", r"\%(^\s*\)\@<=界.\+", false),
+            ("<", r"<\@<=界.\+", true),
+            ("#", r"<\@<=界.\+", false),
+            ("=<<  ", r"\%(=<<\s\+\)\@<=界.\+", true),
+            ("=   ", r"\%(=<<\s\+\)\@<=界.\+", false),
+            ("=<<   ", r"=<<\s\+\zs界.\+\ze!", true),
+        ] {
+            n.b.set("match_words", format!("界:short,{pat}:finish"))?;
+            let line = format!("{prefix}{token}!");
+            n.replace(0, 1, &[line.as_str()])?;
+            let d = n.get("current", "open", 1, line.len() - 1, 0)?;
+            check!(d.is_some(), valid);
+            if let Some(d) = d {
+                check!(d.get::<usize>("cnum")?, prefix.len() + 1);
+                for dir in ["next", "prev"] {
+                    let col = if dir == "next" { 1 } else { line.len() };
+                    let d = n.require(dir, "open", 1, col, 0)?;
+                    check!(
+                        d.get::<usize>("cnum")?,
+                        if dir == "next" {
+                            prefix.len() + 1
+                        } else {
+                            prefix.len() + token.len() - 3
+                        }
+                    );
+                }
+            }
+        }
+        Ok(())
+    }),
+    ("directional searches retain tag and heredoc markers", |n| {
+        n.buffer(
+            &["plain", "plain", "界 =<<   TAG", "done", "<item>", "finish"],
+            "",
+        )?;
+        n.bo.set("matchpairs", "")?;
+        let words = r"\%(=<<\s\+\)\@<=\S\+:done,<\@<=\a\+:finish";
+        for config in [words.to_string(), format!("{words},other:end")] {
+            n.b.set("match_words", config)?;
+            check!(n.get("prev", "open", 2, 5, 0)?.is_none());
+            check!(n.get("next", "open", 6, 1, 0)?.is_none());
+            for (dir, from, expected) in [
+                ("next", 1, "TAG"),
+                ("prev", 4, "TAG"),
+                ("next", 4, "item"),
+                ("prev", 6, "item"),
+            ] {
+                check!(
+                    n.require(dir, "open", from, 1, 0)?.get::<String>("match")?,
+                    expected
+                );
+            }
+            n.matching(3, 11, &[("TAG", 3, 11), ("done", 4, 1)])?;
+        }
+        n.replace(1, 2, &["other"])?;
+        check!(
+            n.require("next", "open", 1, 1, 0)?.get::<String>("match")?,
+            "other"
+        );
+        Ok(())
+    }),
     ("reverse lookups across dense and multibyte text", |n| {
         let prefix = "界()".repeat(400);
         let nested = "if end ".repeat(512);
@@ -231,11 +506,77 @@ const CLASSIC: &[Case] = &[
         }
         Ok(())
     }),
+    (
+        "local backreferences and atomic groups survive candidate scans",
+        |n| {
+            n.setup(false, false)?;
+            n.buffer(&["fooaa", "fooa", "X"], "")?;
+            n.bo.set("matchpairs", "")?;
+            n.b.set("match_words", r"\%(foo\)\(a\)\1:X")?;
+            let pair = &[("fooaa", 1, 1), ("X", 3, 1)];
+            n.matching(1, 1, pair)?;
+            n.matching(3, 1, pair)?;
+            check!(
+                n.require("next", "open", 1, 1, 0)?.get::<String>("match")?,
+                "fooaa"
+            );
+            check!(n.require("prev", "open", 3, 1, 0)?.get::<usize>("lnum")?, 1);
+            // A union must keep each alternative's local group numbering.
+            n.b.set("match_words", r"\(b\)\1:Y,\%(foo\)\(a\)\1:X")?;
+            check!(
+                n.require("next", "open", 1, 1, 0)?.get::<String>("match")?,
+                "fooaa"
+            );
+            check!(n.require("prev", "open", 3, 1, 0)?.get::<usize>("lnum")?, 1);
+            n.replace(0, 2, &["aab", "ab"])?;
+            n.b.set("match_words", r"\%(a\+\)\@>ab:X")?;
+            check!(n.get("next", "open", 1, 1, 0)?.is_none());
+            check!(n.get("current", "open", 1, 1, 0)?.is_none());
+            Ok(())
+        },
+    ),
     ("identical sides still require whole words", |n| {
         n.buffer(&["xx axx xx"], "")?;
         n.b.set("match_words", r"\<xx\>:\<xx\>")?;
         n.matching(1, 8, &[("xx", 1, 1), ("xx", 1, 8)])
     }),
+    (
+        "single-pass block matches agree with expression skips and preserve their order",
+        |n| {
+            n.buffer(&["A A M Z M Z"], "")?;
+            let pair = &[("A", 1, 1), ("M", 1, 9), ("Z", 1, 11)];
+            for (col, calls) in [
+                (1, "1 3 7 11 3 5 7 9 "),
+                (9, "9 7 3 1 7 5 3 11 "),
+                (11, "11 7 3 1 9 7 5 3 "),
+            ] {
+                n.b.set("match_words", "A:M:Z")?;
+                n.b.set("match_skip", "")?;
+                n.matching(1, col, pair)?;
+                n.b.set("order", "")?;
+                n.b.set(
+                    "match_skip",
+                    "setbufvar(bufnr(), 'order', b:order . col('.') . ' ')",
+                )?;
+                n.matching(1, col, pair)?;
+                check!(n.b.get::<String>("order")?, calls);
+            }
+            // With overlapping alternatives a close nests the pair search
+            // and simultaneously acts as a middle in the second pass.
+            for words in ["A:[MZ]:Z", "A:M:[MZ]", "[AM]:M:Z"] {
+                n.b.set("match_words", words)?;
+                for col in [1, 3, 5, 7, 9, 11] {
+                    n.b.set("match_skip", "")?;
+                    let actual = n.matches(1, col)?;
+                    n.b.set("match_skip", "0")?;
+                    check!(n
+                        .vim
+                        .call_function::<bool>("deep_equal", (actual, n.matches(1, col)?))?);
+                }
+            }
+            Ok(())
+        },
+    ),
     ("literal and dynamic positions in skip predicates", |n| {
         n.buffer(&["(a) (b)"], "")?;
         n.b.set("pos", ".")?;
@@ -288,6 +629,10 @@ const CLASSIC: &[Case] = &[
                 Ok(out)
             };
             let plain = snapshot()?;
+            // Adding keyword rules forces the mixed search, which can
+            // still rule out a bracket type after a failed forward scan.
+            n.b.set("match_words", "A:Z")?;
+            check!(snapshot()?, plain);
             // A raw skip expression forces the general engine at every byte.
             n.b.set("match_skip", "0")?;
             for (actual, expected) in plain.into_iter().zip(snapshot()?) {
@@ -352,6 +697,45 @@ const CLASSIC: &[Case] = &[
             ] {
                 n.b.set("match_words", format!(r"A\g{{syn;{spec}}}:Z"))?;
                 check!(n.get("current", "both_all", 1, col, 0)?.is_some(), yes);
+            }
+            Ok(())
+        },
+    ),
+    (
+        "an unpaired inner tag cannot rule out a different captured name",
+        |n| {
+            n.buffer(&["<a>", "<b>", "target", "</a>"], "")?;
+            n.b.set("match_words", r"<\(\a\+\)>:</\1>")?;
+            n.at(3, 1)?;
+            for _ in 0..2 {
+                check!(n.surrounding(1, false)?, Some([1, 4]));
+            }
+            n.replace(3, 4, &["</b>"])?;
+            check!(n.surrounding(1, false)?, Some([2, 4]));
+            Ok(())
+        },
+    ),
+    (
+        "cached sibling ends preserve counts, sections and edits",
+        |n| {
+            n.buffer(&["{", "A", "x", "M", "text", "Z", "next", "}"], "")?;
+            n.b.set("match_words", "A:M:Z")?;
+            for _ in 0..2 {
+                n.at(7, 1)?;
+                check!(n.surrounding(1, false)?, Some([1, 8]));
+                n.at(6, 1)?;
+                check!(n.surrounding(1, true)?, Some([4, 6]));
+                check!(n.surrounding(1, false)?, Some([2, 6]));
+                n.at(3, 1)?;
+                check!(n.surrounding(1, true)?, Some([2, 4]));
+                check!(n.surrounding(2, false)?, Some([1, 8]));
+            }
+            for end in ["?", "Z", "?"] {
+                n.replace(5, 6, &[end])?;
+                let expected = if end == "Z" { [2, 6] } else { [1, 8] };
+                for _ in 0..2 {
+                    check!(n.surrounding(1, false)?, Some(expected));
+                }
             }
             Ok(())
         },
@@ -491,6 +875,28 @@ const MOTIONS: &[Case] = &[
         }
         Ok(())
     }),
+    (
+        "middle keywords require both endpoints before an operator can act",
+        |n| {
+            n.setup(false, false)?;
+            for (line, col) in [("M M M Z", 1), ("A M M M", 7), ("M M M", 3)] {
+                n.buffer(&[line], "")?;
+                n.b.set("match_words", "A:M:Z")?;
+                n.matching(1, col, &[])?;
+                for keys in ["d%", "dg%"] {
+                    n.at(1, col)?;
+                    n.keys(keys)?;
+                    check!(n.func::<String>("mode", ())?, "n");
+                    check!(
+                        n.api.call_function::<String>("nvim_get_current_line", ())?,
+                        line
+                    );
+                    check!(n.cursor()?, [1, col - 1]);
+                }
+            }
+            Ok(())
+        },
+    ),
     ("forced motion, visual and operator text objects", |n| {
         for (keys, col, expected) in [
             ("d%", 1, " tail"),
@@ -651,9 +1057,319 @@ const MOTIONS: &[Case] = &[
         check!(n.cursor()?, [1, 9]);
         Ok(())
     }),
+    (
+        "counted previous jumps visit distinct earlier interiors",
+        |n| {
+            n.cmd("nmap Z% <Plug>(matchup-Z%)")?;
+            let result = (|| {
+                n.buffer(&["(a) (b) (c) tail"], "")?;
+                for (start, keys, expected) in [
+                    (14, "Z%", 10),
+                    (14, "2Z%", 6),
+                    (14, "3Z%", 2),
+                    (14, "4Z%", 14),
+                    (10, "Z%", 6),
+                    (9, "2Z%", 2),
+                    (2, "Z%", 2),
+                    (1, "Z%", 1),
+                ] {
+                    n.at(1, start)?;
+                    n.keys(keys)?;
+                    check!(n.cursor()?, [1, expected - 1]);
+                }
+                n.buffer(&["「", "  界」", "「", "   x」"], "")?;
+                n.bo.set("matchpairs", "「:」")?;
+                n.at(4, 4)?;
+                n.keys("Z%")?;
+                check!(n.cursor()?, [2, 2]);
+                Ok(())
+            })();
+            n.cmd("nunmap Z%")?;
+            result
+        },
+    ),
+    (
+        "a counted operator that wraps to its seed leaves text intact",
+        |n| {
+            for keys in ["d2%", "d2g%", "dV2%", "c2%"] {
+                n.buffer(&["(abc) tail"], "")?;
+                n.keys(keys)?;
+                check!(
+                    n.api.call_function::<String>("nvim_get_current_line", ())?,
+                    "(abc) tail"
+                );
+                check!(n.func::<String>("mode", ())?, "n");
+            }
+            Ok(())
+        },
+    ),
+    ("HTML objects use complete tags in both engines", |n| {
+        for ts in [false, true] {
+            n.setup(ts, false)?;
+            let line = r#"pre <my-tag title="x>y">世界</my-tag> tail"#;
+            let tag = line.find('<').unwrap() + 1;
+            let content = line.find('世').unwrap() + 1;
+            let closing = line.find("</").unwrap() + 1;
+            for (keys, col, expected) in [
+                ("di%", content, r#"pre <my-tag title="x>y"></my-tag> tail"#),
+                (
+                    "ci%X\x1b",
+                    closing + 3,
+                    r#"pre <my-tag title="x>y">X</my-tag> tail"#,
+                ),
+                ("vi%d", tag + 1, r#"pre <my-tag title="x>y"></my-tag> tail"#),
+                ("da%", tag, "pre  tail"),
+                ("va%d", closing, "pre  tail"),
+            ] {
+                n.buffer(&[line], "html")?;
+                check!(n.current(1, tag + 1)?.get::<i64>("set")? < 0, ts);
+                n.at(1, col)?;
+                n.keys(keys)?;
+                check!(
+                    n.api.call_function::<String>("nvim_get_current_line", ())?,
+                    expected
+                );
+            }
+            n.buffer(&["<div><a></a></div>"], "html")?;
+            n.at(1, 7)?;
+            n.keys("ci%X\x1b")?;
+            check!(
+                n.api.call_function::<String>("nvim_get_current_line", ())?,
+                "<div><a>X</a></div>"
+            );
+            n.buffer(&["<a", "  href='url'>", "value", "</a>", "after"], "html")?;
+            n.at(3, 3)?;
+            n.keys("di%")?;
+            let actual: Vec<String> = n
+                .api
+                .call_function("nvim_buf_get_lines", (0, 0, -1, false))?;
+            check!(actual, ["<a", "  href='url'>", "</a>", "after"]);
+        }
+        Ok(())
+    }),
 ];
 
 const TREESITTER: &[Case] = &[
+    (
+        "HTML selections include self-closing and split end tags",
+        |n| {
+            n.setup(true, false)?;
+            for col in [6, 7, 10] {
+                n.buffer(&["<div><img alt='xyz' /></div> tail"], "html")?;
+                n.at(1, col)?;
+                n.keys("da%")?;
+                check!(
+                    n.api.call_function::<String>("nvim_get_current_line", ())?,
+                    "<div></div> tail"
+                );
+            }
+            for (keys, expected) in [
+                ("di%", vec!["<section>", "</section", "> tail"]),
+                ("ci%X\x1b", vec!["<section>", "X", "</section", "> tail"]),
+                ("da%", vec![" tail"]),
+            ] {
+                n.buffer(&["<section>", "hello", "</section", "> tail"], "html")?;
+                n.at(1, 3)?;
+                n.keys(keys)?;
+                let actual: Vec<String> = n
+                    .api
+                    .call_function("nvim_buf_get_lines", (0, 0, -1, false))?;
+                check!(actual, expected);
+            }
+            Ok(())
+        },
+    ),
+    ("incomplete named tags cannot consume unrelated text", |n| {
+        n.setup(true, false)?;
+        for line in ["<div>body", "<div>body</bad> tail"] {
+            n.buffer(&[line], "html")?;
+            for col in [1, 3] {
+                for keys in ["di%", "da%", "ci%"] {
+                    n.at(1, col)?;
+                    n.keys(keys)?;
+                    check!(
+                        n.api.call_function::<String>("nvim_get_current_line", ())?,
+                        line
+                    );
+                    check!(n.func::<String>("mode", ())?, "n");
+                }
+            }
+        }
+        Ok(())
+    }),
+    ("a virtual end alone is not a target for an operator", |n| {
+        n.setup(true, false)?;
+        let lines = ["def foo():", "    pass"];
+        n.buffer(&lines, "python")?;
+        check!(n.current(1, 1)?.get::<i64>("set")? < 0);
+        n.matching(1, 1, &[("def", 1, 1), ("", 2, 9)])?;
+        for keys in ["d%", "dg%", "c%", "y%"] {
+            n.keys(keys)?;
+            let actual: Vec<String> = n
+                .api
+                .call_function("nvim_buf_get_lines", (0, 0, -1, false))?;
+            check!(actual, lines);
+            check!(n.func::<String>("mode", ())?, "n");
+        }
+        Ok(())
+    }),
+    (
+        "virtual closes bound selections without consuming following code",
+        |n| {
+            n.setup(true, false)?;
+            n.buffer(&["def foo():", "    pass", "after()"], "python")?;
+            n.at(2, 5)?;
+            check!(n.surrounding(1, true)?, Some([1, 2]));
+            n.keys("da%")?;
+            let actual: Vec<String> = n
+                .api
+                .call_function("nvim_buf_get_lines", (0, 0, -1, false))?;
+            check!(actual, ["after()"]);
+            n.buffer(&["if x: f(2); g(3)", "after()"], "python")?;
+            n.at(1, 1)?;
+            n.keys("da%")?;
+            check!(
+                n.api.call_function::<String>("nvim_get_current_line", ())?,
+                ""
+            );
+            Ok(())
+        },
+    ),
+    (
+        "classic brackets bound Tree-sitter searches without hiding closer scopes",
+        |n| {
+            n.setup(true, false)?;
+            let mut lines = vec!["        f(x),"; 505];
+            lines[0] = "def outer():";
+            lines[1] = "    value = [";
+            lines[502] = "        target";
+            lines[503] = "    ]";
+            lines[504] = "    return value";
+            n.buffer(&lines, "python")?;
+            check!(n.current(1, 1)?.get::<i64>("set")? < 0);
+            n.at(503, 9)?;
+            check!(n.surrounding(1, false)?, Some([2, 504]));
+            n.cmd("syntax enable")?;
+            let with_syntax = n.surrounding(1, false)?;
+            n.cmd("syntax off")?;
+            check!(with_syntax, Some([2, 504]));
+            n.buffer(
+                &["function f()", "  if ok then", "    g(x)", "  end", "end"],
+                "lua",
+            )?;
+            n.at(3, 7)?;
+            let [open, _]: [Table; 2] = n.m.call_function("get_surrounding_at", (1, false))?;
+            check!(open.get::<i64>("set")? < 0);
+            check!(open.get::<String>("match")?, "(");
+            check!(n.surrounding(2, false)?, Some([2, 4]));
+            check!(n.surrounding(3, false)?, Some([1, 5]));
+            Ok(())
+        },
+    ),
+    (
+        "enclosing searches track grammar switches and successive edits",
+        |n| {
+            n.setup(true, false)?;
+            n.buffer(&["f(x)"], "lua")?;
+            for (ft, tree) in [("lua", true), ("python", false), ("lua", true)] {
+                n.bo.set("filetype", ft)?;
+                n.at(1, 3)?;
+                let [a, b]: [Table; 2] = n.m.call_function("get_surrounding_at", (1, false))?;
+                check!(a.get::<i64>("set")? < 0, tree);
+                check!(b.get::<usize>("cnum")?, 4);
+            }
+            for text in ["f(x)", "f(xxx)", "f(xxx)", "f(x)"] {
+                n.replace(0, 1, &[text])?;
+                n.at(1, 3)?;
+                let [a, b]: [Table; 2] = n.m.call_function("get_surrounding_at", (1, false))?;
+                check!(a.get::<i64>("set")? < 0);
+                check!(b.get::<usize>("cnum")?, text.len());
+            }
+            Ok(())
+        },
+    ),
+    (
+        "prefix skip changes take effect across classic and Tree-sitter searches",
+        |n| {
+            n.setup(true, false)?;
+            let mut lines = vec!["    f(x)"; 64];
+            lines[0] = "def outer():";
+            lines.extend([
+                "    value = [",
+                "        skip(x),",
+                "        target",
+                "    ]",
+                "    return value",
+            ]);
+            n.buffer(&lines, "python")?;
+            n.cmd("syntax match TestComment /skip/")?;
+            n.at(67, 9)?;
+            for (skip, prev, enclosing) in [
+                ("r:skip", "[", [65, 68]),
+                ("r:^##", "(", [65, 68]),
+                ("r:value", "(", [1, 69]),
+                ("r:skip", "[", [65, 68]),
+            ] {
+                n.b.set("match_skip", skip)?;
+                check!(
+                    n.require("prev", "open", 67, 9, 0)?
+                        .get::<String>("match")?,
+                    prev
+                );
+                for _ in 0..2 {
+                    check!(n.surrounding(1, false)?, Some(enclosing));
+                }
+            }
+            check!(n.get("prev", "open", 67, 9, 1)?.is_none());
+            n.cmd("syntax clear")
+        },
+    ),
+    (
+        "Tree-sitter wins equal positions across query blocks in both directions",
+        |n| {
+            n.setup(true, false)?;
+            let mut lines = vec![""; 130];
+            lines[64] = "f(x)";
+            lines[127] = "g(y)";
+            n.buffer(&lines, "lua")?;
+            for (dir, side, from, row, col) in
+                [("next", "open", 64, 65, 2), ("prev", "close", 129, 128, 4)]
+            {
+                let hit = n.require(dir, side, from, 1, 1)?;
+                check!(hit.get::<i64>("set")? < 0);
+                check!(hit.get::<usize>("lnum")?, row);
+                check!(hit.get::<usize>("cnum")?, col);
+            }
+            Ok(())
+        },
+    ),
+    (
+        "dense Tree-sitter calls retain the exact sibling, side and byte column",
+        |n| {
+            n.setup(true, false)?;
+            let call = "f('界'); ";
+            n.buffer(&[call.repeat(200)], "lua")?;
+            for i in [0, 1, 98, 100, 199] {
+                let col = i * call.len() + 2;
+                check!(n.current(1, col)?.get::<i64>("set")? < 0);
+                let pair = &[("(", 1, col), (")", 1, col + 6)];
+                n.matching(1, col, pair)?;
+                n.matching(1, col + 6, pair)?;
+                n.matching(1, col + 1, &[("'", 1, col + 1), ("'", 1, col + 5)])?;
+                check!(
+                    n.require("next", "close", 1, col, 1)?
+                        .get::<usize>("cnum")?,
+                    col + 5
+                );
+                check!(
+                    n.require("prev", "open", 1, col + 6, 1)?
+                        .get::<usize>("cnum")?,
+                    col + 1
+                );
+            }
+            Ok(())
+        },
+    ),
     (
         "nested scopes, sibling returns and query window boundaries",
         |n| {
@@ -996,6 +1712,38 @@ const HIGHLIGHT: &[Case] = &[
             n.highlight(false)?;
             check!(n.marks()?.len(), 0);
             check!(n.get("current", "both_all", 1, 1, 0)?.is_none());
+            Ok(())
+        },
+    ),
+    (
+        "changing iskeyword refreshes a highlight without a cursor move",
+        |n| {
+            n.setup(false, true)?;
+            n.buffer(&["if-test end"], "")?;
+            n.b.set("match_words", r"\<if\>:\<end\>")?;
+            for (isk, count) in [("@", 2), ("@,-", 0), ("@", 2)] {
+                n.bo.set("iskeyword", isk)?;
+                n.highlight(false)?;
+                check!(n.marks()?.len(), count);
+            }
+            Ok(())
+        },
+    ),
+    (
+        "highlight follows syntax changes at a stationary cursor",
+        |n| {
+            n.setup(false, true)?;
+            n.buffer(&["(x)"], "")?;
+            for (cmd, count) in [
+                ("syntax match SomeGroup /x/", 2),
+                ("syntax match SomeComment /)/", 0),
+                ("syntax clear SomeComment", 2),
+                ("syntax clear", 2),
+            ] {
+                n.cmd(cmd)?;
+                n.highlight(false)?;
+                check!(n.marks()?.len(), count);
+            }
             Ok(())
         },
     ),

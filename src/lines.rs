@@ -3,6 +3,7 @@
 //! whole source, which then also serves all classic lookups on that revision.
 
 use std::cell::{Cell, OnceCell};
+use std::ops::Range;
 use std::rc::Rc;
 
 use nvim_oxi::api::Buffer;
@@ -130,7 +131,14 @@ impl Changes {
         attached.then_some(changes)
     }
 
-    pub fn update(&self, lines: &Lines, tick: u32, source: &Rc<Source>) -> Option<Rc<Source>> {
+    /// Return the new source and the replaced byte range in the old one.
+    /// Everything outside this range was copied directly from that source.
+    pub fn update(
+        &self,
+        lines: &Lines,
+        tick: u32,
+        source: &Rc<Source>,
+    ) -> Option<(Rc<Source>, Range<usize>)> {
         let change = self.pending.take()?;
         if tick.checked_add(1)? != lines.tick
             || change.tick != lines.tick
@@ -152,13 +160,10 @@ impl Changes {
         }
         let replacement = lines.fetch(change.first, change.new_end)?;
         if source.text[old.clone()] == replacement.text {
-            return Some(Rc::clone(source));
+            return Some((Rc::clone(source), old));
         }
-        Some(Rc::new(source.splice(
-            change.first,
-            change.old_end,
-            &replacement,
-        )))
+        let new = source.splice(change.first, change.old_end, &replacement);
+        Some((Rc::new(new), old))
     }
 }
 

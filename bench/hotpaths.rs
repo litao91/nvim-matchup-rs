@@ -90,6 +90,40 @@ pub(super) fn run(n: &Editor) -> Result<()> {
         let pair = n.matches(1, 7)?;
         Ok(pair.get::<Table>(pair.raw_len())?.get::<usize>(2)? == 3)
     })?;
+    let mut blocks = vec!["if ok then"];
+    for _ in 0..330 {
+        blocks.extend(["if ok then", "else", "end"]);
+    }
+    blocks.extend(["else", "  return x", "end"]);
+    n.buffer(&blocks, "lua")?;
+    measure("classic Lua blocks", 30, |i| {
+        let row = if i % 2 == 0 { 1 } else { blocks.len() };
+        let pair = n.matches(row, 1)?;
+        Ok(pair.raw_len() == 3
+            && pair.get::<Table>(1)?.get::<usize>(2)? == 1
+            && pair.get::<Table>(2)?.get::<usize>(2)? == blocks.len() - 2
+            && pair.get::<Table>(3)?.get::<usize>(2)? == blocks.len())
+    })?;
+    // A single unbounded rule such as a Lua long comment or a Vim heredoc
+    // should not force a miss to revisit every preceding pair on the line.
+    let long_line = format!("{}word", "foo(x) ".repeat(1500));
+    for ft in ["lua", "vim", "html", "c"] {
+        n.buffer(&[&long_line], ft)?;
+        check!(pair_col(1, 4, 2)?, 6);
+        measure(&format!("classic {ft} long miss"), 25, |i| {
+            Ok(n.get("current", "both_all", 1, long_line.len() - i % 4, 0)?
+                .is_none())
+        })?;
+    }
+    // The name of a heredoc or HTML tag can start only after its marker.
+    // Exercise a directional scan across rows that lack those markers.
+    let plain = vec!["word123 other_word abcde xyz repeated text"; 250];
+    for ft in ["vim", "html"] {
+        n.buffer(&plain, ft)?;
+        measure(&format!("classic {ft} prev miss"), 25, |_| {
+            Ok(n.get("prev", "open", plain.len(), 1, 0)?.is_none())
+        })?;
+    }
 
     n.buffer(&vec!["(x)    -- a simple line with text in it"; 25000], "")?;
     measure("large buffer move", 240, |i| {
@@ -139,14 +173,66 @@ pub(super) fn run(n: &Editor) -> Result<()> {
         Ok(n.surrounding(1, false)? == Some([1, 504]))
     })?;
     let incomplete = format!("{{{} x }}", "(".repeat(1000));
-    n.buffer(&[incomplete.as_str()], "")?;
-    n.at(1, 1003)?;
-    measure("incomplete nesting", 10, |_| {
-        let [open, close]: [Table; 2] = n.m.call_function("get_surrounding_at", (1, false))?;
-        Ok(open.get::<usize>("cnum")? == 1 && close.get::<usize>("cnum")? == incomplete.len())
-    })?;
+    for (ft, label) in [
+        ("", "incomplete nesting"),
+        ("lua", "incomplete Lua nesting"),
+    ] {
+        n.buffer(&[incomplete.as_str()], ft)?;
+        n.at(1, 1003)?;
+        measure(label, 10, |_| {
+            let [open, close]: [Table; 2] = n.m.call_function("get_surrounding_at", (1, false))?;
+            Ok(open.get::<usize>("cnum")? == 1 && close.get::<usize>("cnum")? == incomplete.len())
+        })?;
+    }
 
     n.setup(true, false)?;
+    let dense = "f(1); ".repeat(2500);
+    n.buffer(&[&dense], "lua")?;
+    let last = dense.len() - 4;
+    check!(n.current(1, last)?.get::<i64>("set")? < 0);
+    measure("TS dense matching", 100, |i| {
+        let col = last - (i % 80) * 6;
+        Ok(pair_col(1, col, 2)? == col + 2)
+    })?;
+
+    // A grammar can own the outer function while classic rules handle all
+    // its brackets. Look for the list around 500 completed call expressions.
+    let mut python = vec!["        f(x),"; 505];
+    python[0] = "def outer():";
+    python[1] = "    value = [";
+    python[502] = "        target";
+    python[503] = "    ]";
+    python[504] = "    return value";
+    n.buffer(&python, "python")?;
+    check!(n.current(1, 1)?.get::<i64>("set")? < 0);
+    let enclosing = |i: usize| {
+        n.at(503, 9 + i % 5)?;
+        Ok(n.surrounding(1, false)? == Some([2, 504]))
+    };
+    measure("TS Python enclosing", 9, enclosing)?;
+    n.cmd("syntax enable")?;
+    measure("TS Python with syntax", 9, enclosing)?;
+    // Move the close on every edit. Returning stale endpoints must fail
+    // even when the cursor stays on the same line.
+    measure("TS Python edit with syntax", 9, |i| {
+        let close = if i % 2 == 0 {
+            n.replace(503, 503, &[""])?;
+            505
+        } else {
+            n.replace::<&str>(503, 504, &[])?;
+            504
+        };
+        n.at(503, 9 + i % 5)?;
+        Ok(n.surrounding(1, false)? == Some([2, close]))
+    })?;
+    n.b.set("match_skip", "r:^##")?;
+    measure("TS Python prefix skip", 9, enclosing)?;
+    // Dynamic expressions must still run on every access, including on
+    // repeated lookups that can reuse the Tree-sitter query results.
+    n.b.set("match_skip", "0")?;
+    measure("TS Python expression", 9, enclosing)?;
+    n.cmd("syntax off")?;
+
     let mut lines = Vec::with_capacity(1500);
     for i in 1..=300 {
         lines.push(format!("local function f{i}(x)"));
@@ -166,14 +252,16 @@ pub(super) fn run(n: &Editor) -> Result<()> {
         ts(if i % 2 == 1 { 751 } else { 1 })
     })?;
     for (dir, offset) in [("next", 3), ("prev", -1)] {
-        measure(&format!("TS {dir} moving"), 90, |i| {
+        // Traverse the same 400 lines three times. This includes both
+        // first visits and returns to an earlier query block.
+        measure(&format!("TS {dir} moving"), 240, |i| {
             let l = 503 + 5 * (i % 80);
             n.at(l, 7)?;
             let d = n.require(dir, "open", l, 7, 0)?;
             Ok(d.get::<i64>("set")? < 0 && d.get::<i64>("lnum")? == l as i64 + offset)
         })?;
     }
-    measure("TS same text edit", 40, |_| {
+    measure("TS same text edit", 240, |_| {
         n.replace(752, 753, &["    return true"])?;
         ts_pair()
     })?;

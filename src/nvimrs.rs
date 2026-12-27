@@ -79,6 +79,14 @@ struct Legacy {
 
 static LEGACY: std::sync::OnceLock<Legacy> = std::sync::OnceLock::new();
 
+pub(crate) fn before_nvim_013() -> bool {
+    LEGACY.get().is_some()
+}
+
+pub(crate) fn is_nvim_011() -> bool {
+    LEGACY.get().is_some_and(|v| v.v11)
+}
+
 pub(crate) fn initialize(funcs: &mlua::Table) -> mlua::Result<()> {
     use mlua::{Error, ObjectLike};
     let has = |feature: &str| funcs.call_function::<i64>("has", feature);
@@ -248,8 +256,7 @@ const _: () = assert!(std::mem::offset_of!(KeyDictSetExtmark, tail) == 112);
 fn extmark_bit(index: u64) -> u64 {
     // In 0.11 the mask omitted _subpriority. It precedes the undo_restore
     // and virt_text_pos bits but follows end_col, hl_group and virt_text.
-    1 << (index
-        - u64::from(index >= OPTIDX_EXTMARK_UNDO_RESTORE && LEGACY.get().is_some_and(|v| v.v11)))
+    1 << (index - u64::from(index >= OPTIDX_EXTMARK_UNDO_RESTORE && is_nvim_011()))
 }
 
 /// `KeyDict_option` (keysets_defs.h:171-180).
@@ -269,7 +276,7 @@ const OPTIDX_OPTION_SCOPE: u64 = 4;
 
 fn option_bit(index: u64) -> u64 {
     // 0.13 added tab just before win and scope in the generated mask.
-    1 << (index - u64::from(index >= OPTIDX_OPTION_WIN && LEGACY.get().is_some()))
+    1 << (index - u64::from(index >= OPTIDX_OPTION_WIN && before_nvim_013()))
 }
 
 const _: () = assert!(std::mem::size_of::<Object>() == 32);

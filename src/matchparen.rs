@@ -100,7 +100,6 @@ struct HighlightKey {
     cursor: Pos,
     mode: char,
     patterns: u64,
-    syntax_on: bool,
     synmaxcol: i64,
 }
 
@@ -223,15 +222,13 @@ fn highlight_in(ctx: &Ctx, force_update: bool, changing_insert: bool) {
     if ctx.stale() {
         return;
     }
-    // A raw expression can depend on arbitrary state outside the buffer.
-    let cacheable = !matches!(compiled.skip, crate::skip::SkipKind::Raw { .. });
+    let cacheable = ctx.cacheable();
     let key = HighlightKey {
         bufnr: ctx.buf.handle(),
         tick: ctx.lines.tick,
         cursor,
         mode: real_mode.chars().next().unwrap_or('n'),
         patterns: compiled.src_hash,
-        syntax_on: ctx.syntax_on,
         synmaxcol: ctx.synmaxcol,
     };
     {
