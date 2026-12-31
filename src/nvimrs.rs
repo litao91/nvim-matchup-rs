@@ -311,7 +311,7 @@ unsafe extern "C" {
         name: CStr,
         value: Object,
         opts: *const KeyDictOption,
-        arena: *mut c_void,
+        arena: *mut ApiArena,
         err: *mut CError,
     ) -> Object;
     fn nvim_get_var(name: CStr, arena: *mut ApiArena, err: *mut CError) -> Object;
@@ -644,10 +644,8 @@ pub(crate) fn set_option_string(name: &str, buf: i32, win: i32, value: &str) -> 
         opts.is_set |= option_bit(OPTIDX_OPTION_WIN);
     }
     let mut err = CError::new();
-    // SAFETY: `cname` is backed by `_ng` (outlives the call), `opts`/`err` are
-    // valid pointers, arena is null so any nvim allocation uses xmalloc (the
-    // returned `Object` owns it), `value` borrows storage as above, and
-    // LUA_INTERNAL_CALL is the internal channel id.
+    // SAFETY: _ng and storage back the arguments for the whole call. The
+    // version-specific signatures and channel follow the module contract.
     unsafe {
         if let Some(v) = LEGACY.get() {
             (v.set)(
@@ -658,14 +656,28 @@ pub(crate) fn set_option_string(name: &str, buf: i32, win: i32, value: &str) -> 
                 &mut err,
             );
         } else {
-            nvim_set_option_value(
+            // Since 0.13 the setter allocates both a temporary command-line
+            // string and a structured result. Release them together, including
+            // on errors. Avoid allocating entire blocks on hosts without the
+            // arena cleanup symbol.
+            let mut arena = ApiArena::default();
+            let scratch = if cleanup().free_blocks.is_some() {
+                &mut arena
+            } else {
+                ptr::null_mut()
+            };
+            let result = nvim_set_option_value(
                 LUA_INTERNAL_CALL,
                 cname,
                 Object::from(value),
                 &opts,
-                ptr::null_mut(),
+                scratch,
                 &mut err,
             );
+            if !scratch.is_null() {
+                // The result belongs to the arena, including any nested items.
+                std::mem::forget(result);
+            }
         }
     }
     !err.is_err()
@@ -687,7 +699,7 @@ impl Drop for ApiArena {
             if let Some(free) = cleanup().free_blocks {
                 // SAFETY: arena_finish returns exactly cur_blk and resets
                 // the arena. This arena is already being dropped, and no
-                // references to its contents can escape Scope::read.
+                // references to its contents escape the API wrappers.
                 unsafe { free(self.cur_blk) };
             }
         }

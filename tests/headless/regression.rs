@@ -840,6 +840,21 @@ const CLASSIC: &[Case] = &[
             Ok(())
         },
     ),
+    (
+        "reapplying C++ template rules preserves the other buffer-local pairs",
+        |n| {
+            let prefs = dict!(n, "cpp" => dict!(n, "template" => true));
+            n.m.call_function::<()>("setup", dict!(n, "matchpref" => prefs))?;
+            n.buffer(&["(x)"], "cpp")?;
+            // Neovim 0.13+ returns a structured list from this option write.
+            for _ in 0..3 {
+                n.bo.set("matchpairs", "(:),<:>,「:」")?;
+                n.m.call_function::<()>("apply_ftplugin", ())?;
+                check!(n.bo.get::<String>("matchpairs")?, "(:),「:」");
+            }
+            Ok(())
+        },
+    ),
 ];
 
 const MOTIONS: &[Case] = &[
