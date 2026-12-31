@@ -735,6 +735,14 @@ impl State {
         self.ft_config.borrow_mut().insert(buf, Rc::new(cfg));
     }
 
+    pub fn set_ft_matchparen_enabled(&self, buf: i32, enabled: Option<bool>) {
+        let mut map = self.ft_config.borrow_mut();
+        let cfg = map.entry(buf).or_default();
+        let mut c = (**cfg).clone();
+        c.matchparen_enabled = enabled;
+        *cfg = Rc::new(c);
+    }
+
     /// Per-buffer matchparen enable override (None = use the global toggle).
     pub fn ft_matchparen_enabled(&self, buf: i32) -> Option<bool> {
         self.ft_config

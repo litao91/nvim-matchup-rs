@@ -336,6 +336,17 @@ pub(crate) fn module(lua: &Lua, state: &SharedState) -> Result<Table> {
         }
         Ok(())
     })?;
+    m.bind("disable_matchparen", |_, s, buf: Option<i32>| {
+        let buf = buf.unwrap_or_else(|| nvim_oxi::api::get_current_buf().handle());
+        s.set_ft_matchparen_enabled(buf, Some(false));
+        matchparen::clear(s);
+        Ok(())
+    })?;
+    m.bind("enable_matchparen", |_, s, buf: Option<i32>| {
+        let buf = buf.unwrap_or_else(|| nvim_oxi::api::get_current_buf().handle());
+        s.set_ft_matchparen_enabled(buf, None);
+        Ok(())
+    })?;
     m.bind(
         "matchpref",
         |_, s, (ft, id, default): (String, String, bool)| {
